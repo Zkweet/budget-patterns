@@ -375,7 +375,7 @@ def test_ui_markup_helpers():
 
 
 def test_sync_reports_steps(conn, monkeypatch):
-    """run_all сообщает о начале и итоге каждого шага; упавший шаг не останавливает остальные."""
+    """run_all сообщает наблюдателям о начале, ходе и итоге каждого шага; упавший шаг не останавливает остальные."""
     from budget import sync
     from budget.sources import SyncStep
 
@@ -395,16 +395,51 @@ def test_sync_reports_steps(conn, monkeypatch):
 
     steps = [Step("Курсы", lambda p: "USD 500"), Step("Binance", boom), Step("Скины CS2", skins),
              Step("Акции", lambda p: "ок")]
-    events, progress = [], []
-    results = sync.run_all(conn, steps, only=["Курсы", "Binance", "Скины CS2"],
-                           on_step=lambda *a: events.append(a), on_progress=lambda *a: progress.append(a))
+    events = []
+    results = sync.run_all(conn, steps, only=["Курсы", "Binance", "Скины CS2"], observers=[Recorder(events)])
     failed = ("Binance", False, "RuntimeError: нет связи")
     assert results == [("Курсы", True, "USD 500"), failed, ("Скины CS2", True, "ок")]
-    assert events == [("Курсы", None, ""), ("Курсы", True, "USD 500"), ("Binance", None, ""), failed,
-                      ("Скины CS2", None, ""), ("Скины CS2", True, "ок")]
-    assert progress == [(0.5, "AK-47")]
+    assert events == [("started", "Курсы"), ("finished", ("Курсы", True, "USD 500")),
+                      ("started", "Binance"), ("finished", failed),
+                      ("started", "Скины CS2"), ("progress", (0.5, "AK-47")), ("finished", ("Скины CS2", True, "ок"))]
     assert conn.execute("SELECT COUNT(*) n FROM sync_log").fetchone()["n"] == 3
-    assert [r[0] for r in sync.run_all(conn, steps)] == ["Курсы", "Binance", "Скины CS2", "Акции"]  # без колбэков — как раньше
+    assert [r[0] for r in sync.run_all(conn, steps)] == ["Курсы", "Binance", "Скины CS2", "Акции"]  # без наблюдателей
+
+    class OnlyFinished(sync.SyncObserver):  # наблюдатель переопределяет только нужные события
+        def step_finished(self, result):
+            events.append(result.name)
+
+    events.clear()
+    sync.run_all(conn, steps, only=["Скины CS2"], observers=[OnlyFinished(), Recorder(events)])
+    assert events == [("started", "Скины CS2"), ("progress", (0.5, "AK-47")),
+                      "Скины CS2", ("finished", ("Скины CS2", True, "ок"))]
+
+
+def test_console_report_prints_each_step(capsys):
+    """Запуск по расписанию печатает итог каждого шага в том же виде, что и раньше."""
+    from budget.sync import ConsoleReport, StepResult
+    report = ConsoleReport()
+    report.step_started("Курсы")
+    report.progress(0.5, "AK-47")
+    report.step_finished(StepResult("Курсы", True, "USD 500"))
+    report.step_finished(StepResult("Binance", False, "RuntimeError: нет связи"))
+    assert capsys.readouterr().out == "[OK] Курсы: USD 500\n[ОШИБКА] Binance: RuntimeError: нет связи\n"
+
+
+class Recorder:
+    """Наблюдатель для тестов: записывает события синхронизации по порядку."""
+
+    def __init__(self, events):
+        self.events = events
+
+    def step_started(self, name):
+        self.events.append(("started", name))
+
+    def step_finished(self, result):
+        self.events.append(("finished", tuple(result)))
+
+    def progress(self, share, item):
+        self.events.append(("progress", (share, item)))
 
 
 def test_ai_streaming_turn(conn, monkeypatch):
@@ -764,8 +799,9 @@ def test_sync_skins_fallback_to_steam(offline_sources, monkeypatch):
     assert not ok and "SteamID для запасного пути не указан" in msg and "HTTP 403" in msg
 
     set_setting(conn, "steam_id", "76561190000000000")
-    progress = []
-    (name, ok, msg), = sync.run_all(conn, offline_steps(), only=["Скины CS2"], on_progress=lambda p, item: progress.append((p, item)))
+    events = []
+    (name, ok, msg), = sync.run_all(conn, offline_steps(), only=["Скины CS2"], observers=[Recorder(events)])
+    progress = [payload for kind, payload in events if kind == "progress"]
     assert ok and msg == ("Steam + CSFloat (запасной путь: CSFloat отклонил ключ (HTTP 403)): с ценой 1, "
                           "без цены 2, всего 600 ₸")
     assert progress == [(0.0, "Case A"), (1 / 3, "Medal C"), (2 / 3, "Skin B")]

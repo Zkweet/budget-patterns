@@ -686,28 +686,34 @@ def fresh_list(items: list[tuple[str, str | None | list]], today: date | None = 
 _FLASH_KEY = "sync_flash"
 
 
+class SyncStatusPanel(sync.SyncObserver):
+    """Живой список шагов внутри st.status: серый кружок → крутилка → галочка или ошибка."""
+
+    def __init__(self, names: list[str]):
+        self.slots = {name: st.empty() for name in names}
+        for name in names:
+            self.slots[name].markdown(f":gray[:material/radio_button_unchecked: {name}]")
+        self.current = ""
+
+    def step_started(self, name: str) -> None:
+        self.current = name
+        self.slots[name].markdown(f":material/progress_activity: **{name}**…")
+
+    def step_finished(self, result: sync.StepResult) -> None:
+        icon = ":green[:material/check_circle:]" if result.ok else ":red[:material/error:]"
+        self.slots[result.name].markdown(f"{icon} **{result.name}:** {result.message}")
+
+    def progress(self, share: float, item: str) -> None:  # запасной путь скинов: цена по каждому названию
+        self.slots[self.current].markdown(f":material/progress_activity: **{self.current}** · {share:.0%} · {item}")
+
+
 def run_sync(c, only: list[str] | None = None, label: str = "Обновляю данные") -> None:
     """Синхронизация с живым списком шагов. Итог показывается после перезапуска страницы (show_sync_flash):
     так цифры на странице сразу новые, а сообщения не сдвигают вёрстку."""
     steps = services().sync_steps()
     names = [step.name for step in steps if not only or step.name in only]
     with st.status(f"{label}…", expanded=True) as status:
-        slots = {n: st.empty() for n in names}
-        for n in names:
-            slots[n].markdown(f":gray[:material/radio_button_unchecked: {n}]")
-
-        def on_step(name: str, ok: bool | None, msg: str) -> None:
-            if ok is None:
-                slots[name].markdown(f":material/progress_activity: **{name}**…")
-            elif ok:
-                slots[name].markdown(f":green[:material/check_circle:] **{name}:** {msg}")
-            else:
-                slots[name].markdown(f":red[:material/error:] **{name}:** {msg}")
-
-        def on_progress(p: float, item: str) -> None:  # запасной путь скинов: цена по каждому названию
-            slots["Скины CS2"].markdown(f":material/progress_activity: **Скины CS2** · {p:.0%} · {item}")
-
-        results = sync.run_all(c, steps, only=only, on_step=on_step, on_progress=on_progress)
+        results = sync.run_all(c, steps, only=only, observers=[SyncStatusPanel(names)])
         failed = sum(not ok for _, ok, _ in results)
         status.update(label="Готово" if not failed else f"Готово, с ошибками: {failed}",
                       state="error" if failed else "complete")
