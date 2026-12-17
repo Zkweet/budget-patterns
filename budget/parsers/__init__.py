@@ -5,7 +5,11 @@ import io
 
 import pdfplumber
 
-from . import freedom, halyk, kaspi, kaspi_deposit
+from . import kaspi_deposit
+from .freedom import FreedomParser
+from .halyk import HalykParser
+from .kaspi import KaspiParser
+from .kaspi_deposit import KaspiDepositParser
 from .base import CheckResult, ParsedStatement, UnsupportedStatement, reconcile
 
 __all__ = ["parse_pdf", "reconcile", "ParsedStatement", "CheckResult", "UnsupportedStatement", "BANK_NAMES"]
@@ -42,11 +46,11 @@ def detect(text: str) -> str:
     raise UnsupportedStatement("Не узнал банк. Поддерживаются выписки Kaspi Gold, Kaspi Депозит, Halyk и Freedom Super Card.")
 
 
-PARSERS = {"kaspi": kaspi.parse, "kaspi_deposit": kaspi_deposit.parse, "halyk": halyk.parse, "freedom": freedom.parse}
+PARSERS = {"kaspi": KaspiParser(), "kaspi_deposit": KaspiDepositParser(), "halyk": HalykParser(), "freedom": FreedomParser()}
 
 
 def parse_pdf(data: bytes) -> ParsedStatement:
     text, rows = extract(data)
     if not text.strip():
         raise UnsupportedStatement("В PDF нет текста (скан?). Скачай выписку из приложения банка заново.")
-    return PARSERS[detect(text)](text, rows)
+    return PARSERS[detect(text)].parse(text, rows)

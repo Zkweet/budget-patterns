@@ -5,11 +5,59 @@ import re
 
 from ..categorize import normalize_merchant
 from ..money import mask, parse_amount_ru, parse_date
-from .base import ParsedAccount, ParsedStatement, ParsedTxn, UnsupportedStatement, clean
+from .base import ParsedAccount, ParsedTxn, StatementParser, clean
 
 DATE = r"\d{2}\.\d{2}\.\d{4}"
 CCY = r"(KZT|USD|EUR|RUB|GBP|CNY|AED|TRY)"
-BAL = re.compile(rf"(-?[\d\s ]+,\d{{2}})\s*{CCY}")
+BAL = re.compile(rf"(-?[\d\s ]+,\d{{2}})\s*{CCY}")
+
+
+class HalykParser(StatementParser):
+    name = "Halyk"
+    bank = "halyk"
+    date_pattern = DATE
+    period_pattern = rf"Период выписки:\s*с\s*({DATE})\s*по\s*({DATE})"
+    min_cells = 9
+
+    def find_accounts(self, text, rows, period_from, period_to):
+        # первый счёт в шапке (обычно KZT) — основной: к нему привязана карта
+        numbers = dict(re.findall(rf"Номер сч[её]та {CCY}:\s*(KZ[0-9A-Z]+)", text))
+        if not numbers:
+            raise self.error("не нашёл номера счетов")
+        opening = _balances(text, "Входящий остаток")
+        closing = _balances(text, "Исходящий остаток")
+        return [ParsedAccount(number=n, currency=c, name=f"Halyk {c} {mask(n)}", opening=opening.get(c), closing=closing.get(c))
+                for c, n in numbers.items()]
+
+    def parse_row(self, row, accounts):
+        numbers = {a.currency: a.number for a in accounts}
+        primary = accounts[0].currency
+        desc = clean(row[2])
+        amount = round(_num(row[5]) + _num(row[6]) + _num(row[7]), 2)
+        op_ccy, op_amount = clean(row[4]), _num(row[3])
+        cm = re.search(rf"\({CCY}\)", clean(row[8]))
+        if cm:
+            ccy = cm.group(1)
+        elif op_ccy in numbers and op_ccy != primary and abs(abs(amount) - abs(op_amount)) < 0.005:
+            # операция по карте в валюте, и сумма в валюте счёта совпала с суммой операции —
+            # значит, списали с валютного счёта (например, покупка в долларах с долларового счёта)
+            ccy = op_ccy
+        else:
+            ccy = primary
+        return ParsedTxn(
+            account_number=numbers.get(ccy, numbers[primary]),
+            date=parse_date(clean(row[0])),
+            amount=amount,
+            currency=ccy,
+            op_type=_op_type(desc),
+            description=desc,
+            merchant=_merchant(desc),
+        )
+
+    def keep_accounts(self, accounts, transactions):
+        """Пустые валютные счета (без операций и с нулевыми остатками) не создаём."""
+        used = {t.currency for t in transactions}
+        return [a for a in accounts if a.currency in used or a.closing or a.opening]
 
 
 def _balances(text: str, label: str) -> dict[str, float]:
@@ -22,63 +70,6 @@ def _balances(text: str, label: str) -> dict[str, float]:
 def _num(cell: str | None) -> float:
     c = clean(cell)
     return parse_amount_ru(c) if c else 0.0
-
-
-def parse(text: str, rows: list[list[str]]) -> ParsedStatement:
-    m = re.search(rf"Период выписки:\s*с\s*({DATE})\s*по\s*({DATE})", text)
-    if not m:
-        raise UnsupportedStatement("Halyk: не нашёл период выписки")
-    numbers = dict(
-        (c, n) for c, n in re.findall(rf"Номер сч[её]та {CCY}:\s*(KZ[0-9A-Z]+)", text)
-    )
-    if not numbers:
-        raise UnsupportedStatement("Halyk: не нашёл номера счетов")
-    opening = _balances(text, "Входящий остаток")
-    closing = _balances(text, "Исходящий остаток")
-    primary = next(iter(numbers))  # первый счёт в шапке (обычно KZT) — к нему привязана карта
-
-    txs: list[ParsedTxn] = []
-    for row in rows:
-        if len(row) < 9 or not re.fullmatch(DATE, clean(row[0])):
-            continue
-        desc = clean(row[2])
-        acct_cell = clean(row[8])
-        cm = re.search(rf"\({CCY}\)", acct_cell)
-        amount = round(_num(row[5]) + _num(row[6]) + _num(row[7]), 2)
-        op_ccy, op_amount = clean(row[4]), _num(row[3])
-        if cm:
-            ccy = cm.group(1)
-        elif op_ccy in numbers and op_ccy != primary and abs(abs(amount) - abs(op_amount)) < 0.005:
-            # операция по карте в валюте, и сумма в валюте счёта совпала с суммой операции —
-            # значит, списали с валютного счёта (например, покупка в долларах с долларового счёта)
-            ccy = op_ccy
-        else:
-            ccy = primary
-        txs.append(
-            ParsedTxn(
-                account_number=numbers.get(ccy, numbers[primary]),
-                date=parse_date(clean(row[0])),
-                amount=amount,
-                currency=ccy,
-                op_type=_op_type(desc),
-                description=desc,
-                merchant=_merchant(desc),
-            )
-        )
-
-    used = {t.currency for t in txs}
-    accounts = [
-        ParsedAccount(
-            number=n,
-            currency=c,
-            name=f"Halyk {c} {mask(n)}",
-            opening=opening.get(c),
-            closing=closing.get(c),
-        )
-        for c, n in numbers.items()
-        if c in used or closing.get(c) or opening.get(c)
-    ]
-    return ParsedStatement("halyk", parse_date(m.group(1)), parse_date(m.group(2)), accounts, txs)
 
 
 def _op_type(desc: str) -> str:

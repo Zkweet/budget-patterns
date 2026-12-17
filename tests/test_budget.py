@@ -9,7 +9,11 @@ from budget import analytics, db
 from budget.categorize import classify, normalize_merchant
 from budget.importer import scrub
 from budget.money import parse_amount_en, parse_amount_ru, parse_date
-from budget.parsers import detect, freedom, halyk, kaspi, reconcile
+from budget.parsers import detect, reconcile
+from budget.parsers.freedom import FreedomParser
+from budget.parsers.halyk import HalykParser
+from budget.parsers.kaspi import KaspiParser
+from budget.parsers.kaspi_deposit import KaspiDepositParser
 from budget.parsers.base import UnsupportedStatement
 from budget.transfers import match_internal_transfers
 
@@ -58,7 +62,7 @@ KASPI_ROWS = [
 
 
 def test_kaspi_parse_and_reconcile():
-    st = kaspi.parse(KASPI_TEXT, KASPI_ROWS)
+    st = KaspiParser().parse(KASPI_TEXT, KASPI_ROWS)
     assert st.period_from == date(2026, 11, 1)
     acc = st.accounts[0]
     assert (acc.opening, acc.closing, acc.name) == (10000.0, 1500.0, "Kaspi Gold *1111")
@@ -72,7 +76,7 @@ def test_kaspi_foreign_currency_and_summary():
     rows = KASPI_ROWS + [["02.11.26", "- 1 000,00 ₸\n(- 2,00 USD)", "Покупка", "Spotify AB"]]
     text = KASPI_TEXT.replace("+ 10 000,00 ₸ Остаток", "+ 11 000,00 ₸ Остаток") + \
         "Пополнения + 0,00 ₸\nПокупки - 3 490,00 ₸ Итого 0,00 ₸\nПереводы на свои счета - 6 010,00 ₸\n"
-    st = kaspi.parse(text, rows)
+    st = KaspiParser().parse(text, rows)
     t = st.transactions[-1]
     assert (t.amount, t.description) == (-1000.0, "Spotify AB (- 2,00 USD)")
     assert st.accounts[0].summary_total == -9500.0
@@ -90,13 +94,12 @@ def test_detect_uses_header_only():
 
 
 def test_kaspi_deposit_parse():
-    from budget.parsers import kaspi_deposit
     text = (f"DEPOSIT\nstatement balance for the period from 01.11.26 to 30.11.26\nAccount number: {FAKE_IBAN}\n"
             "Deposit balance 30.11.26: 1 105,00 ₸\nCurrency: KZT\nDeposit balance 01.11.26 2 000,00 ₸\n")
     rows = [["Date", "Amount", "Transaction", "Details", "Deposit balance"],
             ["02.11.26", "-1 000,00 ₸", "Transfers", "Transfer on the card on kaspi.kz", "1 000,00 ₸"],
             ["30.11.26", "+105,00 ₸", "Interest", "Kaspi Deposit Interest", "1 105,00 ₸"]]
-    st = kaspi_deposit.parse(text, rows)
+    st = KaspiDepositParser().parse(text, rows)
     assert st.accounts[0].name.startswith("Kaspi Депозит")
     assert [t.amount for t in st.transactions] == [-1000.0, 105.0]
     assert reconcile(st)[0].status == "ok"
@@ -108,7 +111,7 @@ def test_halyk_usd_card_purchase():
         ["23.10.2026", "23.10.2026", "Автоконвертация", "103,19", "USD", "103,19", "0,00", "0,00", "KZ00000A0000000000002\n(USD)"],
         ["23.10.2026", "24.10.2026", "Операция оплаты у\nкоммерсанта CSFLOAT", "-103,19", "USD", "0,00", "-103,19", "0,00", "400303******0000"],
     ]
-    st = halyk.parse(text, rows)
+    st = HalykParser().parse(text, rows)
     usd = [t for t in st.transactions if t.currency == "USD"]
     assert [t.amount for t in usd] == [103.19, -103.19]
     assert all(c.status == "ok" for c in reconcile(st))
@@ -117,7 +120,7 @@ def test_halyk_usd_card_purchase():
 def test_kaspi_text_fallback():
     text = KASPI_TEXT + "Дата Сумма Операция Детали\n05.11.26 - 2 500,00 ₸ Покупка TEST SHOP\n" \
         "03.11.26 - 5 000,00 ₸ Перевод на свой На Kaspi Депозит\nсчет\n- Сумма заблокирована.\n"
-    st = kaspi.parse(text, [])
+    st = KaspiParser().parse(text, [])
     assert [(t.op_type, t.amount) for t in st.transactions] == [("Покупка", -2500.0), ("Перевод на свой счет", -5000.0)]
     check = reconcile(st)[0]
     assert check.status == "mismatch" and "+1 000.00" in check.note  # 10 000 − 7 500 ≠ 1 500
@@ -138,7 +141,7 @@ HALYK_ROWS = [
 
 
 def test_halyk_parse_and_reconcile():
-    st = halyk.parse(HALYK_TEXT, HALYK_ROWS)
+    st = HalykParser().parse(HALYK_TEXT, HALYK_ROWS)
     assert [a.currency for a in st.accounts] == ["KZT"]  # пустые USD/EUR не создаём
     assert [t.amount for t in st.transactions] == [-600.0, -50.0, 500.0]
     assert st.transactions[0].merchant == "TEST"
@@ -158,7 +161,7 @@ FREEDOM_ROWS = [
 
 
 def test_freedom_parse():
-    st = freedom.parse(FREEDOM_TEXT, FREEDOM_ROWS)
+    st = FreedomParser().parse(FREEDOM_TEXT, FREEDOM_ROWS)
     assert {a.currency: a.closing for a in st.accounts} == {"USD": 1.5, "KZT": 2.56}
     assert [t.amount for t in st.transactions] == [-6573.0, -150000.0]
     assert st.transactions[0].merchant == "ARBUZ GROUP"
@@ -630,9 +633,8 @@ SNAPSHOT = Path(__file__).parent / "data" / "parsers_before.json"
 
 def parse_case(bank: str, text: str, rows: list) -> dict:
     from dataclasses import asdict
-    from budget.parsers import kaspi_deposit
-    parsers = {"kaspi": kaspi.parse, "kaspi_deposit": kaspi_deposit.parse, "halyk": halyk.parse, "freedom": freedom.parse}
-    return json.loads(json.dumps(asdict(parsers[bank](text, rows)), default=str, ensure_ascii=False))
+    parsers = {"kaspi": KaspiParser(), "kaspi_deposit": KaspiDepositParser(), "halyk": HalykParser(), "freedom": FreedomParser()}
+    return json.loads(json.dumps(asdict(parsers[bank].parse(text, rows)), default=str, ensure_ascii=False))
 
 
 @pytest.mark.parametrize("case", sorted(PARSER_CASES))
