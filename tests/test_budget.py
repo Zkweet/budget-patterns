@@ -374,17 +374,24 @@ def test_ui_markup_helpers():
 def test_sync_reports_steps(conn, monkeypatch):
     """run_all сообщает о начале и итоге каждого шага; упавший шаг не останавливает остальные."""
     from budget import sync
+    from budget.sources import SyncStep
 
-    def boom(c):
+    class Step(SyncStep):
+        def __init__(self, name, action):
+            self.name, self.action = name, action
+
+        def run(self, conn, progress=None):
+            return self.action(progress)
+
+    def boom(progress):
         raise RuntimeError("нет связи")
 
-    def skins(c, progress=None):
+    def skins(progress):
         progress(0.5, "AK-47")
         return "ок"
 
-    monkeypatch.setattr(sync, "sync_skins", skins)
-    monkeypatch.setattr(sync, "STEPS", [("Курсы", lambda c: "USD 500"), ("Binance", boom), ("Скины CS2", skins),
-                                        ("Акции", lambda c: "ок")])
+    monkeypatch.setattr(sync, "STEPS", [Step("Курсы", lambda p: "USD 500"), Step("Binance", boom),
+                                        Step("Скины CS2", skins), Step("Акции", lambda p: "ок")])
     events, progress = [], []
     results = sync.run_all(conn, only=["Курсы", "Binance", "Скины CS2"],
                            on_step=lambda *a: events.append(a), on_progress=lambda *a: progress.append(a))
@@ -765,3 +772,4 @@ def test_sync_skips_sources_without_keys(conn, monkeypatch):
     monkeypatch.setattr(secrets, "get", lambda name: None)
     results = sync.run_all(conn, only=["Binance", "Скины CS2"])
     assert results == [("Binance", True, "пропущено: нет ключа Binance"), ("Скины CS2", True, "пропущено: нет ключа CSFloat")]
+

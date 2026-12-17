@@ -681,7 +681,7 @@ _FLASH_KEY = "sync_flash"
 def run_sync(c, only: list[str] | None = None, label: str = "Обновляю данные") -> None:
     """Синхронизация с живым списком шагов. Итог показывается после перезапуска страницы (show_sync_flash):
     так цифры на странице сразу новые, а сообщения не сдвигают вёрстку."""
-    names = [n for n, _ in sync.STEPS if not only or n in only]
+    names = [step.name for step in sync.STEPS if not only or step.name in only]
     with st.status(f"{label}…", expanded=True) as status:
         slots = {n: st.empty() for n in names}
         for n in names:
