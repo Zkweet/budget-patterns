@@ -844,3 +844,19 @@ def test_classify_every_branch(conn, operation, expected):
     conn.execute("INSERT INTO merchant_rules VALUES ('MY CAFE', 'Кафе и рестораны', 'expense', 'user')")
     conn.execute("INSERT INTO merchant_rules VALUES ('GLOVO', 'Подарки', 'expense', 'ai')")
     assert tuple(classify(conn, *operation)) == expected
+
+
+def test_rule_chain_is_extensible():
+    """Новое правило — новое звено; остальные звенья и порядок их вызова не меняются."""
+    from budget.categorize import Classification, KeywordRule, Operation, Rule, UnrecognizedRule, build_chain
+
+    class TaxRule(Rule):
+        def check(self, op):
+            return Classification("expense", "Налоги", "rule", False) if "налог" in op.text.lower() else None
+
+    chain = build_chain(TaxRule(), KeywordRule(), UnrecognizedRule())
+    assert chain.handle(Operation("Платеж", "Налог на имущество", "", -100)).category == "Налоги"
+    assert chain.handle(Operation("Покупка", "WOLT", "WOLT", -100)).category == "Доставка еды"
+    assert chain.handle(Operation("Покупка", "???", "", -100)).category is None
+    with pytest.raises(LookupError):
+        build_chain(TaxRule()).handle(Operation("Покупка", "???", "", -100))

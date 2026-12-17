@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import re
 import sqlite3
+from abc import ABC, abstractmethod
+from dataclasses import dataclass
+from typing import NamedTuple
 
 from .db import get_setting
 
@@ -70,41 +73,156 @@ def normalize_merchant(text: str) -> str:
     return t[:60]
 
 
-def classify(conn: sqlite3.Connection, op_type: str, description: str, merchant: str, amount: float):
+# --- Цепочка правил (Chain of Responsibility) ---------------------------------------------------------------
+
+class Classification(NamedTuple):
+    kind: str
+    category: str | None      # None — правила не узнали операцию, её разметит Claude или пользователь
+    source: str               # rule | ai | user
+    needs_review: bool
+
+
+@dataclass
+class Operation:
+    """Операция, которую нужно отнести к категории."""
+    op_type: str
+    description: str
+    merchant: str
+    amount: float
+
+    @property
+    def text(self) -> str:
+        """По этому тексту ищут регулярные выражения правил."""
+        return f"{self.op_type} {self.description}"
+
+    @property
+    def default_kind(self) -> str:
+        """Списание или покупка/оплата — расход, остальное — доход."""
+        return "expense" if self.amount < 0 or re.search(r"покупка|оплат|платеж", self.op_type or "", re.I) else "income"
+
+
+class Rule(ABC):
+    """Звено цепочки: узнаёт операцию — отвечает, не узнаёт — передаёт следующему звену."""
+
+    def __init__(self) -> None:
+        self.next_rule: Rule | None = None
+
+    def handle(self, op: Operation) -> Classification:
+        result = self.check(op)
+        if result is not None:
+            return result
+        if self.next_rule is None:
+            raise LookupError("цепочка правил должна заканчиваться звеном, которое отвечает всегда")
+        return self.next_rule.handle(op)
+
+    @abstractmethod
+    def check(self, op: Operation) -> Classification | None:
+        """Классификация, если правило узнало операцию, иначе None."""
+
+
+class FamilyRule(Rule):
+    """Входящие переводы от родных (имена задаются в Настройках) — «Помощь от семьи»."""
+
+    def __init__(self, conn: sqlite3.Connection) -> None:
+        super().__init__()
+        self.conn = conn
+
+    def check(self, op):
+        if op.amount <= 0:
+            return None
+        names = [s.strip().lower() for s in (get_setting(self.conn, "family_senders", "") or "").split(",") if s.strip()]
+        if any(name in op.text.lower() for name in names):
+            return Classification("income", "Помощь от семьи", "rule", False)
+        return None
+
+
+class SystemRegexRule(Rule):
+    """Встроенные правила по тексту операции (SYSTEM_RULES): свои счета, проценты, возвраты, крипта…"""
+
+    def check(self, op):
+        for pattern, kind, category, review in SYSTEM_RULES:
+            if pattern.search(op.text):
+                return Classification(kind, category, "rule", review)
+        return None
+
+
+class MerchantRule(Rule):
+    """Правила, сохранённые для мерчанта пользователем или Claude (таблица merchant_rules)."""
+
+    def __init__(self, conn: sqlite3.Connection) -> None:
+        super().__init__()
+        self.conn = conn
+
+    def check(self, op):
+        if not op.merchant:
+            return None
+        row = self.conn.execute("SELECT category, kind, source FROM merchant_rules WHERE merchant = ?",
+                                (op.merchant,)).fetchone()
+        return Classification(row["kind"], row["category"], row["source"], False) if row else None
+
+
+class KeywordRule(Rule):
+    """Расходы по ключевым словам (KEYWORD_RULES): доставка, такси, продукты, подписки…"""
+
+    def check(self, op):
+        if op.default_kind != "expense":
+            return None
+        for pattern, category in KEYWORD_RULES:
+            if pattern.search(op.text):
+                return Classification("expense", category, "rule", False)
+        return None
+
+
+class IncomingPurchaseRule(Rule):
+    """Плюс по покупке — возврат или курсовая разница: это расход без категории."""
+
+    def check(self, op):
+        if op.default_kind == "income" and re.search(r"покупка", op.op_type or "", re.I):
+            return Classification("expense", None, "rule", False)
+        return None
+
+
+class PersonTransferRule(Rule):
+    """Переводы людям в Kaspi: это может быть и P2P-покупка крипты — пусть человек посмотрит."""
+
+    def check(self, op):
+        if not re.fullmatch(r"\s*перевод\s*", op.op_type or "", re.I):
+            return None
+        if op.amount < 0:
+            return Classification("expense", "Переводы людям", "rule", True)
+        return Classification("income", "Поступления", "rule", True)
+
+
+class UnrecognizedRule(Rule):
+    """Последнее звено: правила не узнали операцию — без категории (дальше её разметит Claude)."""
+
+    def check(self, op):
+        return Classification(op.default_kind, None, "rule", False)
+
+
+def build_chain(*rules: Rule) -> Rule:
+    """Связывает звенья по порядку и возвращает первое."""
+    for current, following in zip(rules, rules[1:]):
+        current.next_rule = following
+    return rules[0]
+
+
+def default_chain(conn: sqlite3.Connection) -> Rule:
+    """Цепочка собирается здесь и только здесь. Порядок звеньев = порядок проверок, от него зависят результаты."""
+    return build_chain(
+        FamilyRule(conn),
+        SystemRegexRule(),
+        MerchantRule(conn),
+        KeywordRule(),
+        IncomingPurchaseRule(),
+        PersonTransferRule(),
+        UnrecognizedRule(),
+    )
+
+
+def classify(conn: sqlite3.Connection, op_type: str, description: str, merchant: str, amount: float) -> Classification:
     """→ (kind, category | None, source, needs_review)"""
-    text = f"{op_type} {description}"
-    # Переводы от родных (список имён задаётся в Настройках) — «Помощь от семьи»
-    if amount > 0:
-        family = [s.strip().lower() for s in (get_setting(conn, "family_senders", "") or "").split(",") if s.strip()]
-        if any(name in text.lower() for name in family):
-            return "income", "Помощь от семьи", "rule", False
-    for rx, kind, cat, review in SYSTEM_RULES:
-        if rx.search(text):
-            return kind, cat, "rule", review
-
-    default_kind = "expense" if amount < 0 or re.search(r"покупка|оплат|платеж", op_type or "", re.I) else "income"
-
-    if merchant:
-        row = conn.execute(
-            "SELECT category, kind, source FROM merchant_rules WHERE merchant = ?", (merchant,)
-        ).fetchone()
-        if row:
-            return row["kind"], row["category"], row["source"], False
-
-    if default_kind == "expense":
-        for rx, cat in KEYWORD_RULES:
-            if rx.search(text):
-                return "expense", cat, "rule", False
-    if default_kind == "income" and re.search(r"покупка", op_type or "", re.I):
-        # плюс по покупке — возврат или курсовая разница
-        return "expense", None, "rule", False
-
-    # Переводы людям в Kaspi: это может быть и P2P-покупка крипты — пусть человек посмотрит
-    if re.fullmatch(r"\s*перевод\s*", op_type or "", re.I):
-        return ("expense" if amount < 0 else "income"), (
-            "Переводы людям" if amount < 0 else "Поступления"
-        ), "rule", True
-    return default_kind, None, "rule", False
+    return default_chain(conn).handle(Operation(op_type, description, merchant, amount))
 
 
 def reclassify_uncategorized(conn: sqlite3.Connection) -> int:
