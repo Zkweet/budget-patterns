@@ -669,3 +669,99 @@ def test_bank_names_for_interface():
 def test_parsers_match_snapshot(case):
     expected = json.loads(SNAPSHOT.read_text(encoding="utf-8"))[case]
     assert parse_case(*PARSER_CASES[case]) == expected
+
+
+# --- Источники активов: поведение шагов синхронизации без сети ----------------------------------------------------
+
+@pytest.fixture
+def offline_sources(conn, monkeypatch):
+    """Ключи «есть», курс доллара 500 ₸, все сетевые вызовы подменены."""
+    import time as time_module
+
+    from budget import secrets
+    from budget.connectors import binance, csfloat, quotes, steam
+    keys = {"binance_api_key": "k", "binance_api_secret": "s", "csfloat_api_key": "c"}
+    monkeypatch.setattr(secrets, "get", lambda name: keys.get(name))
+    monkeypatch.setattr(time_module, "sleep", lambda s: None)
+    conn.execute("INSERT INTO fx_rates(date, currency, rate_kzt) VALUES (?, 'USD', 500)", (date.today().isoformat(),))
+    monkeypatch.setattr(binance.Binance, "balances",
+                        lambda self: ({"BTC": {"Spot": 0.01, "Earn": 0.02}, "DUST": {"Spot": 1.0}, "USDT": {"Funding": 10.0}},
+                                      ["Funding: тест"]))
+    monkeypatch.setattr(binance.Binance, "prices_usd", lambda self, assets: {"BTC": 100000.0, "DUST": 0.000001, "USDT": 1.0})
+    monkeypatch.setattr(csfloat, "my_inventory", lambda key: [
+        {"name": "Case A", "type": "Container", "price_cents": 50.0},
+        {"name": "Case A", "type": "Container", "price_cents": None},
+        {"name": "Skin B", "type": "Skin", "price_cents": 1000.0},
+        {"name": "Medal C", "type": "Collectible", "price_cents": None},
+    ])
+    monkeypatch.setattr(steam, "fetch_inventory", lambda steam_id: [
+        {"market_hash_name": "Case A", "count": 3, "marketable": True, "tradable": True, "type": "Container"},
+        {"market_hash_name": "Medal C", "count": 1, "marketable": False, "tradable": False, "type": "Collectible"},
+        {"market_hash_name": "Skin B", "count": 1, "marketable": True, "tradable": False, "type": "Skin"},
+    ])
+    monkeypatch.setattr(csfloat, "lowest_price_usd", lambda name, key, http=None: {"Case A": 0.4, "Skin B": None}[name])
+    monkeypatch.setattr(quotes, "last_prices", lambda tickers: {"AAPL": 200.0})
+    conn.execute("INSERT INTO stock_positions(ticker, name, market, currency, quantity, avg_price) "
+                 "VALUES ('AAPL', 'Apple', 'US', 'USD', 2, 150), ('MSFT', 'Microsoft', 'US', 'USD', 1, 300)")
+    conn.execute("INSERT INTO stock_positions(ticker, name, market, currency, quantity, manual_price, price_date) "
+                 "VALUES ('KZTK', 'Казахтелеком', 'KZ', 'KZT', 10, 40000, '2026-12-01')")
+    return conn
+
+
+def holdings(conn, asset_class):
+    rows = conn.execute("SELECT asset, quantity, price, price_ccy, value_kzt, extra FROM holdings "
+                        "WHERE asset_class = ? ORDER BY asset", (asset_class,))
+    return [(r["asset"], r["quantity"], r["price"], r["price_ccy"],
+             None if r["value_kzt"] is None else round(r["value_kzt"], 2), json.loads(r["extra"])) for r in rows]
+
+
+def test_sync_sources_offline(offline_sources):
+    from budget import sync
+    conn = offline_sources
+    results = dict((name, (ok, msg)) for name, ok, msg in sync.run_all(conn, only=["Binance", "Скины CS2", "Акции"]))
+    assert results["Binance"] == (True, "активов: 2, всего 1 505 000 ₸ (не удалось: Funding: тест)")
+    assert holdings(conn, "crypto") == [
+        ("BTC", 0.03, 100000.0, "USD", 1500000.0, {"wallets": {"Spot": 0.01, "Earn": 0.02}}),
+        ("USDT", 10.0, 1.0, "USD", 5000.0, {"wallets": {"Funding": 10.0}}),
+    ]
+    assert results["Скины CS2"] == (True, "CSFloat: предметов 4 (3 названий), всего 5 500 ₸, без оценки: 1")
+    assert holdings(conn, "skins") == [
+        ("Case A", 2.0, 0.5, "USD", 500.0, {"type": "Container", "source": "CSFloat"}),
+        ("Skin B", 1.0, 10.0, "USD", 5000.0, {"type": "Skin", "source": "CSFloat"}),
+    ]
+    assert results["Акции"] == (True, "позиций: 3, всего 600 000 ₸; нет котировки: MSFT")
+    assert [(a, q, p, v) for a, q, p, _, v, _ in holdings(conn, "stocks")] == [
+        ("AAPL", 2.0, 200.0, 200000.0), ("KZTK", 10.0, 40000.0, 400000.0), ("MSFT", 1.0, None, None)]
+
+
+def test_sync_skins_fallback_to_steam(offline_sources, monkeypatch):
+    """CSFloat не отдал инвентарь — инвентарь из Steam и цены листингов CSFloat; ход выполнения сообщается."""
+    from budget import sync
+    from budget.connectors import csfloat
+    from budget.db import set_setting
+    conn = offline_sources
+
+    def refused(key):
+        raise csfloat.CSFloatError("CSFloat отклонил ключ (HTTP 403)")
+
+    monkeypatch.setattr(csfloat, "my_inventory", refused)
+    (name, ok, msg), = sync.run_all(conn, only=["Скины CS2"])
+    assert not ok and "SteamID для запасного пути не указан" in msg and "HTTP 403" in msg
+
+    set_setting(conn, "steam_id", "76561190000000000")
+    progress = []
+    (name, ok, msg), = sync.run_all(conn, only=["Скины CS2"], on_progress=lambda p, item: progress.append((p, item)))
+    assert ok and msg == ("Steam + CSFloat (запасной путь: CSFloat отклонил ключ (HTTP 403)): с ценой 1, "
+                          "без цены 2, всего 600 ₸")
+    assert progress == [(0.0, "Case A"), (1 / 3, "Medal C"), (2 / 3, "Skin B")]
+    assert holdings(conn, "skins") == [("Case A", 3.0, 0.4, "USD", 600.0,
+                                        {"type": "Container", "tradable": True, "source": "Steam + листинги CSFloat"})]
+    cached = conn.execute("SELECT market_hash_name, price_usd FROM skin_prices ORDER BY 1").fetchall()
+    assert [tuple(r) for r in cached] == [("Case A", 0.4), ("Medal C", None), ("Skin B", None)]
+
+
+def test_sync_skips_sources_without_keys(conn, monkeypatch):
+    from budget import secrets, sync
+    monkeypatch.setattr(secrets, "get", lambda name: None)
+    results = sync.run_all(conn, only=["Binance", "Скины CS2"])
+    assert results == [("Binance", True, "пропущено: нет ключа Binance"), ("Скины CS2", True, "пропущено: нет ключа CSFloat")]
