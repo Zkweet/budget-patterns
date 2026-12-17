@@ -868,3 +868,38 @@ def test_import_flow_matches_snapshot(monkeypatch):
     expected = json.loads((Path(__file__).parent / "data" / "import_flow_before.json").read_text(encoding="utf-8"))
     actual = json.loads(json.dumps(import_flow.run(monkeypatch.setattr), ensure_ascii=False))
     assert actual == expected
+
+
+def test_transaction_repository_keeps_manual_and_private_rules(conn):
+    """Правила не трогают ручные категории; Claude не получает входящие переводы от людей."""
+    from budget.repositories import NewTransaction, TransactionRepository
+    conn.execute("INSERT INTO accounts(id, ext_key, bank, name, currency) VALUES (1, 'a', 'kaspi', 'K', 'KZT')")
+    repo = TransactionRepository(conn)
+
+    def tx(n, amount, op, merchant, category=None, source=None):
+        return NewTransaction(1, "2026-10-01", amount, "KZT", op, merchant, merchant, "expense",
+                              category, source, False, f"k{n}", None)
+
+    assert repo.add(tx(1, -500, "Покупка", "SHOP"))
+    assert not repo.add(tx(1, -500, "Покупка", "SHOP"))           # тот же dedupe_key — дубль
+    repo.add(tx(2, -700, "Покупка", "SHOP", "Еда", "user"))         # правка пользователя
+    repo.add(tx(3, 9000, "Перевод", "Иван И."))                     # входящий перевод от человека
+    repo.add(tx(4, 300, "Покупка", "REFUND SHOP"))                  # возврат по покупке — можно размечать
+    assert repo.count() == 4 and repo.count_uncategorized() == 3
+    assert sorted(r["merchant"] for r in repo.merchants_for_ai(10)) == ["REFUND SHOP", "SHOP"]
+    assert repo.count_merchants_for_ai() == 2
+    assert repo.set_category_for_merchant("SHOP", "expense", "Разное", "ai") == 1
+    assert conn.execute("SELECT category FROM transactions WHERE dedupe_key = 'k2'").fetchone()[0] == "Еда"
+
+
+def test_merchant_rule_works_with_any_repository():
+    """Звено цепочки зависит от интерфейса репозитория, а не от SQLite: в тесте база не нужна."""
+    from budget.categorize import MerchantRule, Operation
+
+    class InMemoryRules:
+        def get(self, merchant):
+            return {"kind": "expense", "category": "Кафе", "source": "user"} if merchant == "COFFEE" else None
+
+    rule = MerchantRule(InMemoryRules())
+    assert rule.check(Operation("Покупка", "COFFEE", "COFFEE", -900)) == ("expense", "Кафе", "user", False)
+    assert rule.check(Operation("Покупка", "OTHER", "OTHER", -900)) is None

@@ -6,6 +6,7 @@ import anthropic
 import streamlit as st
 
 from budget import ai, chats, db, secrets
+from budget.repositories import TransactionRepository
 from ui.common import conn, icon, md_plain
 
 TOOL_LABELS = {
@@ -145,7 +146,7 @@ else:
                         chat_row(chat)
             st.caption(f"Хранятся последние {chats.KEEP} — в базе на этом компьютере. Открой диалог, чтобы продолжить.")
 
-uncat = c.execute("SELECT COUNT(DISTINCT merchant) n FROM transactions WHERE category IS NULL AND COALESCE(merchant,'') != '' AND (amount < 0 OR op_type LIKE '%окупк%')").fetchone()["n"]
+uncat = TransactionRepository(c).count_merchants_for_ai()
 if uncat:
     col1, col2 = st.columns([3, 1], vertical_alignment="center")
     col1.caption(f"Мерчантов без категории: {uncat} — анализ расходов будет точнее после разметки.")

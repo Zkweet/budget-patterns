@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from typing import NamedTuple
 
 from .db import get_setting
+from .repositories import MerchantRuleRepository, TransactionRepository
 
 # kind: expense — расход, income — доход, transfer — между своими счетами, invest — вложения (крипта, акции, скины)
 EXPENSE_CATEGORIES = [
@@ -149,15 +150,14 @@ class SystemRegexRule(Rule):
 class MerchantRule(Rule):
     """Правила, сохранённые для мерчанта пользователем или Claude (таблица merchant_rules)."""
 
-    def __init__(self, conn: sqlite3.Connection) -> None:
+    def __init__(self, rules: MerchantRuleRepository) -> None:
         super().__init__()
-        self.conn = conn
+        self.rules = rules
 
     def check(self, op):
         if not op.merchant:
             return None
-        row = self.conn.execute("SELECT category, kind, source FROM merchant_rules WHERE merchant = ?",
-                                (op.merchant,)).fetchone()
+        row = self.rules.get(op.merchant)
         return Classification(row["kind"], row["category"], row["source"], False) if row else None
 
 
@@ -203,7 +203,7 @@ def default_chain(conn: sqlite3.Connection) -> Rule:
     return build_chain(
         FamilyRule(conn),
         SystemRegexRule(),
-        MerchantRule(conn),
+        MerchantRule(MerchantRuleRepository(conn)),
         KeywordRule(),
         PersonTransferRule(),
         UnrecognizedRule(),
@@ -217,31 +217,16 @@ def classify(conn: sqlite3.Connection, op_type: str, description: str, merchant:
 
 def reclassify_uncategorized(conn: sqlite3.Connection) -> int:
     """Прогнать правила заново по операциям без категории (например, после добавления новых правил)."""
-    done = 0
-    for r in conn.execute(
-        "SELECT id, op_type, description, merchant, amount FROM transactions "
-        "WHERE category IS NULL AND COALESCE(category_source, '') NOT IN ('user', 'match')"
-    ).fetchall():
+    transactions, done = TransactionRepository(conn), 0
+    for r in transactions.uncategorized_for_rules():
         kind, cat, source, review = classify(conn, r["op_type"], r["description"], r["merchant"], r["amount"])
         if cat:
-            conn.execute(
-                "UPDATE transactions SET kind = ?, category = ?, category_source = ?, needs_review = ? WHERE id = ?",
-                (kind, cat, source, int(review), r["id"]),
-            )
+            transactions.set_category(r["id"], kind, cat, source, review)
             done += 1
     return done
 
 
 def apply_rule_to_merchant(conn: sqlite3.Connection, merchant: str, kind: str, category: str, source: str) -> int:
     """Сохранить правило и применить его ко всем операциям этого мерчанта (кроме правленых вручную)."""
-    conn.execute(
-        "INSERT INTO merchant_rules(merchant, category, kind, source) VALUES (?, ?, ?, ?) "
-        "ON CONFLICT(merchant) DO UPDATE SET category = excluded.category, kind = excluded.kind, source = excluded.source",
-        (merchant, category, kind, source),
-    )
-    cur = conn.execute(
-        "UPDATE transactions SET category = ?, kind = ?, category_source = ?, needs_review = 0 "
-        "WHERE merchant = ? AND COALESCE(category_source, '') NOT IN ('user', 'match')",
-        (category, kind, source, merchant),
-    )
-    return cur.rowcount
+    MerchantRuleRepository(conn).save(merchant, kind, category, source)
+    return TransactionRepository(conn).set_category_for_merchant(merchant, kind, category, source)

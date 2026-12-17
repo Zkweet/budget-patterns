@@ -4,6 +4,7 @@ import streamlit as st
 
 from budget import ai, secrets, securities, sync
 from budget.importer import import_pdf
+from budget.repositories import TransactionRepository
 from budget.parsers import BANK_NAMES
 from ui.common import BAD, GOOD, REF_GRAY, conn, merged_periods, rgba, show, style
 
@@ -79,9 +80,7 @@ if files and st.button("Загрузить", type="primary", icon=":material/upl
             for name, ok, msg in sync.run_all(c, only=["Курсы Нацбанка", "Акции"]):
                 (st.caption if ok else st.error)(f"{name}: {msg}")
 
-uncat = c.execute(
-    "SELECT COUNT(DISTINCT merchant) n FROM transactions WHERE category IS NULL AND COALESCE(merchant,'') != '' AND (amount < 0 OR op_type LIKE '%окупк%')"
-).fetchone()["n"]
+uncat = TransactionRepository(c).count_merchants_for_ai()
 if uncat:
     st.divider()
     st.markdown(f"**Мерчантов без категории: {uncat}.** Claude разметит их один раз, дальше правило применяется само.")

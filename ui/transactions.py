@@ -5,6 +5,7 @@ import plotly.graph_objects as go
 import streamlit as st
 
 from budget import analytics
+from budget.repositories import TransactionRepository
 from budget.categorize import (
     EXPENSE_CATEGORIES, INCOME_CATEGORIES, INVEST_CATEGORIES, KIND_LABELS, TRANSFER_CATEGORIES,
     apply_rule_to_merchant,
@@ -136,10 +137,7 @@ if st.button("Сохранить изменения", type="primary"):
         if (row["Тип"], row["Категория"], row["Проверить"]) == (before["Тип"], before["Категория"], before["Проверить"]):
             continue
         kind = kind_rev[row["Тип"]]
-        c.execute(
-            "UPDATE transactions SET kind = ?, category = ?, needs_review = ?, category_source = 'user' WHERE id = ?",
-            (kind, row["Категория"], int(row["Проверить"]), int(tx_id)),
-        )
+        TransactionRepository(c).set_category(int(tx_id), kind, row["Категория"], "user", bool(row["Проверить"]))
         merchant = df.loc[df["id"] == tx_id, "merchant"].iloc[0]
         if apply_all and merchant and row["Категория"] and kind != "transfer":
             apply_rule_to_merchant(c, merchant, kind, row["Категория"], "user")

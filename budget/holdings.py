@@ -1,10 +1,11 @@
 """Снимок активов: позиция Holding и её сохранение в таблицу holdings."""
 from __future__ import annotations
 
-import json
 import sqlite3
 from dataclasses import dataclass, field
 from datetime import date
+
+from .repositories import HoldingRepository
 
 
 @dataclass
@@ -28,11 +29,4 @@ def total_kzt(holdings: list[Holding]) -> float:
 
 def save_holdings(conn: sqlite3.Connection, asset_class: str, holdings: list[Holding]) -> None:
     """Снимок класса активов на сегодня заменяет предыдущий снимок за этот же день."""
-    today = date.today().isoformat()
-    conn.execute("DELETE FROM holdings WHERE date = ? AND asset_class = ?", (today, asset_class))
-    conn.executemany(
-        "INSERT INTO holdings(date, asset_class, asset, quantity, price, price_ccy, value_kzt, extra) "
-        "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-        [(today, asset_class, h.asset, h.quantity, h.price, h.price_ccy, h.value_kzt,
-          json.dumps(h.extra, ensure_ascii=False)) for h in holdings],
-    )
+    HoldingRepository(conn).replace_day(date.today().isoformat(), asset_class, holdings)

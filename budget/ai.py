@@ -22,6 +22,7 @@ from .categorize import (
     EXPENSE_CATEGORIES, INCOME_CATEGORIES, INVEST_CATEGORIES, apply_rule_to_merchant,
 )
 from .db import session
+from .repositories import TransactionRepository
 
 MODEL = "claude-opus-5-5"
 # Если классификаторы безопасности по ошибке отклонят запрос, API сам повторит его на запасной модели.
@@ -58,15 +59,7 @@ class CategorizationResult(BaseModel):
 
 def categorize_with_claude(conn, limit: int = 150) -> int:
     """Разметить мерчантов без категории. Каждый мерчант размечается один раз — дальше работает правило."""
-    rows = conn.execute(
-        # Только покупки и платежи: входящие переводы от людей (имена) в Claude не отправляем —
-        # их размечает сам пользователь
-        """SELECT merchant, MIN(op_type) op_type, COUNT(*) n, SUM(amount < 0) outgoing
-           FROM transactions WHERE category IS NULL AND COALESCE(merchant, '') != ''
-             AND (amount < 0 OR op_type LIKE '%окупк%')
-           GROUP BY merchant ORDER BY n DESC LIMIT ?""",
-        (limit,),
-    ).fetchall()
+    rows = TransactionRepository(conn).merchants_for_ai(limit)  # без входящих переводов от людей
     if not rows:
         return 0
     lines = "\n".join(

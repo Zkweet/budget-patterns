@@ -5,6 +5,7 @@ import plotly.graph_objects as go
 import streamlit as st
 
 from budget import analytics
+from budget.repositories import TransactionRepository
 from ui.common import (
     CLASS_ORDER, MONTHS_RU_FULL, REF_GRAY, STRONG, class_color, conn, fmt_kzt, fmt_short, fmt_signed, fresh_list,
     hbar_layout, hero_card, kind_color, mode, month_label, rgba, run_sync, shade, share_list, show,
@@ -13,7 +14,8 @@ from ui.common import (
 
 c = conn()
 nw = analytics.net_worth(c)
-has_tx = c.execute("SELECT COUNT(*) n FROM transactions").fetchone()["n"]
+transactions = TransactionRepository(c)
+has_tx = transactions.count()
 
 head, action = st.columns([3, 1], vertical_alignment="bottom")
 head.title("Обзор")
@@ -287,8 +289,8 @@ if not cf.empty:
                                 hide_index=True, width="stretch",
                             )
 
-review = c.execute("SELECT COUNT(*) n FROM transactions WHERE needs_review = 1").fetchone()["n"]
-uncat = c.execute("SELECT COUNT(*) n FROM transactions WHERE category IS NULL").fetchone()["n"]
+review = transactions.count_needs_review()
+uncat = transactions.count_uncategorized()
 if review or uncat:
     st.warning(f"Переводов на проверку (свои счета или нет?): {review}. Операций без категории: {uncat}. "
                "Открой **Операции** → «Проверить» или разметь их с Claude на странице **Выписки**.")

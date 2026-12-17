@@ -10,6 +10,7 @@ from dataclasses import dataclass, field
 from .categorize import classify
 from .money import account_key, file_hash
 from .parsers import BANK_NAMES, CheckResult, parse_pdf, reconcile
+from .repositories import AccountRepository, NewTransaction, StatementRepository, TransactionRepository
 from .transfers import match_internal_transfers
 
 
@@ -36,9 +37,10 @@ class ImportResult:
 
 
 def import_pdf(conn: sqlite3.Connection, data: bytes, filename: str) -> ImportResult:
+    statements, accounts, transactions = StatementRepository(conn), AccountRepository(conn), TransactionRepository(conn)
     res = ImportResult(filename=filename)
     fh = file_hash(data)
-    if conn.execute("SELECT 1 FROM statements WHERE file_hash = ?", (fh,)).fetchone():
+    if statements.exists(fh):
         res.status = "duplicate"
         res.notes.append("Этот файл уже загружен")
         return res
@@ -57,28 +59,14 @@ def import_pdf(conn: sqlite3.Connection, data: bytes, filename: str) -> ImportRe
 
     acc_ids: dict[str, int] = {}
     for a in st.accounts:
-        key = account_key(a.number)
-        row = conn.execute("SELECT id FROM accounts WHERE ext_key = ?", (key,)).fetchone()
-        if row:
-            acc_ids[a.number] = row["id"]
-        else:
-            cur = conn.execute(
-                "INSERT INTO accounts(ext_key, bank, name, currency) VALUES (?, ?, ?, ?)",
-                (key, st.bank, a.name, a.currency),
-            )
-            acc_ids[a.number] = cur.lastrowid
+        acc_ids[a.number] = accounts.get_or_create(account_key(a.number), st.bank, a.name, a.currency)
         if a.closing is not None and st.period_to:
-            conn.execute(
-                "INSERT OR REPLACE INTO balance_snapshots(account_id, date, balance, source) VALUES (?, ?, ?, 'statement')",
-                (acc_ids[a.number], st.period_to.isoformat(), a.closing),
-            )
+            accounts.save_balance(acc_ids[a.number], st.period_to.isoformat(), a.closing)
 
-    cur = conn.execute(
-        "INSERT INTO statements(file_hash, bank, period_from, period_to, check_status, check_note) VALUES (?, ?, ?, ?, ?, ?)",
-        (fh, st.bank, st.period_from and st.period_from.isoformat(), st.period_to and st.period_to.isoformat(),
-         overall, "; ".join(f"{c.account}: {c.note}" for c in res.checks)),
+    statement_id = statements.add(
+        fh, st.bank, st.period_from and st.period_from.isoformat(), st.period_to and st.period_to.isoformat(),
+        overall, "; ".join(f"{c.account}: {c.note}" for c in res.checks),
     )
-    statement_id = cur.lastrowid
 
     seen: Counter = Counter()
     for t in st.transactions:
@@ -88,20 +76,16 @@ def import_pdf(conn: sqlite3.Connection, data: bytes, filename: str) -> ImportRe
         seen[base] += 1  # две одинаковые покупки в один день — разные операции
         dedupe = hashlib.sha256(f"{base}|{seen[base]}".encode()).hexdigest()
         kind, category, source, review = classify(conn, t.op_type, t.description, t.merchant, t.amount)
-        cur = conn.execute(
-            """INSERT OR IGNORE INTO transactions
-               (account_id, date, amount, currency, op_type, description, merchant, kind, category,
-                category_source, needs_review, dedupe_key, statement_id)
-               VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-            (acc_id, t.date.isoformat(), t.amount, t.currency, t.op_type, t.description, t.merchant,
-             kind, category, source if category else None, int(review), dedupe, statement_id),
-        )
-        if cur.rowcount:
+        is_new = transactions.add(NewTransaction(
+            acc_id, t.date.isoformat(), t.amount, t.currency, t.op_type, t.description, t.merchant,
+            kind, category, source if category else None, review, dedupe, statement_id,
+        ))
+        if is_new:
             res.new += 1
         else:
             res.duplicates += 1
 
-    conn.execute("UPDATE statements SET tx_new = ?, tx_dup = ? WHERE id = ?", (res.new, res.duplicates, statement_id))
+    statements.set_counts(statement_id, res.new, res.duplicates)
     res.transfers_matched = match_internal_transfers(conn)
     conn.commit()
     return res
