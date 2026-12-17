@@ -1,0 +1,601 @@
+"""Тесты на синтетических данных (никаких настоящих выписок в репозитории)."""
+from datetime import date
+
+import pytest
+
+from budget import analytics, db
+from budget.categorize import classify, normalize_merchant
+from budget.importer import scrub
+from budget.money import parse_amount_en, parse_amount_ru, parse_date
+from budget.parsers import detect, freedom, halyk, kaspi, reconcile
+from budget.parsers.base import UnsupportedStatement
+from budget.transfers import match_internal_transfers
+
+FAKE_IBAN = "KZ00000A0000000000001"
+
+
+@pytest.fixture
+def conn(tmp_path, monkeypatch):
+    path = tmp_path / "t.db"
+    monkeypatch.setattr(db, "DB_PATH", path)
+    c = db.connect(path)
+    yield c
+    c.close()
+
+
+def test_amounts_and_dates():
+    assert parse_amount_ru("- 4 370,00 ₸") == -4370.0
+    assert parse_amount_ru("52 372,00") == 52372.0
+    assert parse_amount_en("+6,571.68 ₸") == 6571.68
+    assert parse_date("13.11.26") == date(2026, 11, 13)
+    assert parse_date("01.10.2026") == date(2026, 10, 1)
+
+
+def test_detect_bank():
+    assert detect("Выписка по Kaspi Gold за период") == "kaspi"
+    assert detect("БИК: HSBKKZKX") == "halyk"
+    assert detect('АО "Фридом Банк Казахстан"') == "freedom"
+    with pytest.raises(UnsupportedStatement):
+        detect("какой-то другой банк")
+
+
+KASPI_TEXT = f"""ВЫПИСКА
+по Kaspi Gold за период с 01.11.26 по 05.11.26
+Номер карты: *1111
+Номер счета: {FAKE_IBAN}
+Доступно на 05.11.26: + 1 500,00 ₸ Валюта счета: теңге
+Доступно на 01.11.26 + 10 000,00 ₸ Остаток зарплатных денег 0,00 ₸
+Доступно на 05.11.26 + 1 500,00 ₸
+"""
+KASPI_ROWS = [
+    ["Дата", "Сумма", "Операция", "Детали"],
+    ["05.11.26", "- 2 500,00 ₸", "Покупка", "TEST SHOP"],
+    ["04.11.26", "+ 10,00 ₸", "Покупка", "Some* Service\nКурсовая разница"],
+    ["03.11.26", "- 6 010,00 ₸", "Перевод на свой\nсчет", "На Kaspi Депозит"],
+]
+
+
+def test_kaspi_parse_and_reconcile():
+    st = kaspi.parse(KASPI_TEXT, KASPI_ROWS)
+    assert st.period_from == date(2026, 11, 1)
+    acc = st.accounts[0]
+    assert (acc.opening, acc.closing, acc.name) == (10000.0, 1500.0, "Kaspi Gold *1111")
+    assert [t.amount for t in st.transactions] == [-2500.0, 10.0, -6010.0]
+    assert st.transactions[2].op_type == "Перевод на свой счет"
+    assert st.transactions[1].merchant == "SOME* SERVICE"
+    assert reconcile(st)[0].status == "ok"
+
+
+def test_kaspi_foreign_currency_and_summary():
+    rows = KASPI_ROWS + [["02.11.26", "- 1 000,00 ₸\n(- 2,00 USD)", "Покупка", "Spotify AB"]]
+    text = KASPI_TEXT.replace("+ 10 000,00 ₸ Остаток", "+ 11 000,00 ₸ Остаток") + \
+        "Пополнения + 0,00 ₸\nПокупки - 3 490,00 ₸ Итого 0,00 ₸\nПереводы на свои счета - 6 010,00 ₸\n"
+    st = kaspi.parse(text, rows)
+    t = st.transactions[-1]
+    assert (t.amount, t.description) == (-1000.0, "Spotify AB (- 2,00 USD)")
+    assert st.accounts[0].summary_total == -9500.0
+    assert reconcile(st)[0].status == "ok"
+    # остаток в выписке не сходится, но все операции совпали со сводкой банка — это не ошибка разбора
+    st.accounts[0].closing -= 100
+    check = reconcile(st)[0]
+    assert check.status == "ok" and "заблокированные" in check.note
+
+
+def test_detect_uses_header_only():
+    freedom_text = 'АО "Фридом Банк Казахстан"\nБИК KSNVKZKA\n' + "x" * 500 + "\nперевод на Kaspi Gold CASPKZKA"
+    assert detect(freedom_text) == "freedom"
+    assert detect("DEPOSIT\nstatement balance for the period from 13.11.25 to 13.11.26") == "kaspi_deposit"
+
+
+def test_kaspi_deposit_parse():
+    from budget.parsers import kaspi_deposit
+    text = (f"DEPOSIT\nstatement balance for the period from 01.11.26 to 30.11.26\nAccount number: {FAKE_IBAN}\n"
+            "Deposit balance 30.11.26: 1 105,00 ₸\nCurrency: KZT\nDeposit balance 01.11.26 2 000,00 ₸\n")
+    rows = [["Date", "Amount", "Transaction", "Details", "Deposit balance"],
+            ["02.11.26", "-1 000,00 ₸", "Transfers", "Transfer on the card on kaspi.kz", "1 000,00 ₸"],
+            ["30.11.26", "+105,00 ₸", "Interest", "Kaspi Deposit Interest", "1 105,00 ₸"]]
+    st = kaspi_deposit.parse(text, rows)
+    assert st.accounts[0].name.startswith("Kaspi Депозит")
+    assert [t.amount for t in st.transactions] == [-1000.0, 105.0]
+    assert reconcile(st)[0].status == "ok"
+
+
+def test_halyk_usd_card_purchase():
+    text = HALYK_TEXT.replace("Исходящий остаток: 850,00 KZT; 0,00 USD", "Исходящий остаток: 850,00 KZT; 0,00 USD")
+    rows = HALYK_ROWS + [
+        ["23.10.2026", "23.10.2026", "Автоконвертация", "103,19", "USD", "103,19", "0,00", "0,00", "KZ00000A0000000000002\n(USD)"],
+        ["23.10.2026", "24.10.2026", "Операция оплаты у\nкоммерсанта CSFLOAT", "-103,19", "USD", "0,00", "-103,19", "0,00", "400303******0000"],
+    ]
+    st = halyk.parse(text, rows)
+    usd = [t for t in st.transactions if t.currency == "USD"]
+    assert [t.amount for t in usd] == [103.19, -103.19]
+    assert all(c.status == "ok" for c in reconcile(st))
+
+
+def test_kaspi_text_fallback():
+    text = KASPI_TEXT + "Дата Сумма Операция Детали\n05.11.26 - 2 500,00 ₸ Покупка TEST SHOP\n" \
+        "03.11.26 - 5 000,00 ₸ Перевод на свой На Kaspi Депозит\nсчет\n- Сумма заблокирована.\n"
+    st = kaspi.parse(text, [])
+    assert [(t.op_type, t.amount) for t in st.transactions] == [("Покупка", -2500.0), ("Перевод на свой счет", -5000.0)]
+    check = reconcile(st)[0]
+    assert check.status == "mismatch" and "+1 000.00" in check.note  # 10 000 − 7 500 ≠ 1 500
+
+
+HALYK_TEXT = f"""Период выписки: с 01.10.2026 по 31.10.2026
+Номер счета KZT: {FAKE_IBAN} Входящий остаток: 1 000,00 KZT; 0,00 USD; 0,00 EUR;
+Номер счета USD: KZ00000A0000000000002 Исходящий остаток: 850,00 KZT; 0,00 USD; 0,00 EUR;
+Номер счета EUR: KZ00000A0000000000003
+"""
+HALYK_ROWS = [
+    ["Всего:", "", "", "", "", "", "", "", ""],
+    ["KZT", "", "", "", "", "500,00", "-600,00", "-50,00", ""],
+    ["02.10.2026", "03.10.2026", "Операция оплаты у\nкоммерсанта TEST 123456", "-600,00", "KZT", "0,00", "-600,00", "0,00", "400303******0000"],
+    ["10.10.2026", "10.10.2026", "Ежемесячная комиссия за\nобслуживание карточки", "0,00", "", "0,00", "0,00", "-50,00", "400303******0000"],
+    ["20.10.2026", "20.10.2026", "Поступление на счет", "500,00", "KZT", "500,00", "0,00", "0,00", f"{FAKE_IBAN}\n(KZT)"],
+]
+
+
+def test_halyk_parse_and_reconcile():
+    st = halyk.parse(HALYK_TEXT, HALYK_ROWS)
+    assert [a.currency for a in st.accounts] == ["KZT"]  # пустые USD/EUR не создаём
+    assert [t.amount for t in st.transactions] == [-600.0, -50.0, 500.0]
+    assert st.transactions[0].merchant == "TEST"
+    assert st.transactions[0].op_type == "Покупка"
+    assert reconcile(st)[0].status == "ok"
+
+
+FREEDOM_TEXT = "Выписка по карте Super Card\nза период с 01.09.2026 по 30.09.2026\nНомер карты: **2222\n"
+FREEDOM_ROWS = [
+    ["Номер счёта", "Валюта", "Остаток"],
+    ["KZ00000A000000000USD", "USD", "1.50 $"],
+    ["KZ00000A000000000KZT", "KZT", "2.56 ₸"],
+    ["Дата", "Сумма", "Валюта", "Операция", "Детали"],
+    ["23.09.2026", "-6,573.00 ₸", "KZT", "Платеж", 'ТОО "Arbuz Group (Арбуз Груп)" За\nоплату заказ 1 Arbuz'],
+    ["04.09.2026", "-150,000.00 ₸", "KZT", "Перевод", "Покупка цифровых активов, в том\nчисле перевод"],
+]
+
+
+def test_freedom_parse():
+    st = freedom.parse(FREEDOM_TEXT, FREEDOM_ROWS)
+    assert {a.currency: a.closing for a in st.accounts} == {"USD": 1.5, "KZT": 2.56}
+    assert [t.amount for t in st.transactions] == [-6573.0, -150000.0]
+    assert st.transactions[0].merchant == "ARBUZ GROUP"
+    assert all(c.status == "n/a" for c in reconcile(st))
+
+
+def test_classify(conn):
+    assert classify(conn, "Перевод", "Покупка цифровых активов", "", -1)[:2] == ("invest", "Крипта")
+    assert classify(conn, "Покупка", "STEAMGAMES.COM", "STEAMGAMES.COM", -1)[:2] == ("expense", "Игры")
+    assert classify(conn, "Покупка", "CSFLOAT INC.", "CSFLOAT INC.", -1)[:2] == ("invest", "Скины")
+    assert classify(conn, "Покупка", "GLOVO", "GLOVO", -1)[:2] == ("expense", "Доставка еды")
+    assert classify(conn, "Перевод на свой счет", "На Kaspi Депозит", "", -1)[:2] == ("transfer", "Свои счета")
+    kind, cat, _, review = classify(conn, "Пополнение", "С карты другого банка", "", 5)
+    assert (kind, cat, review) == ("income", "Пополнение с карты", True)
+    assert classify(conn, "Покупка", "UNKNOWN PLACE", "UNKNOWN PLACE", -1)[1] is None
+
+
+def test_scrub_and_normalize():
+    assert scrub(f"Перевод на счет {FAKE_IBAN}. По договору") == "Перевод на счет KZ…0001. По договору"
+    assert normalize_merchant("STEAMGAMES.COM 4259522985") == "STEAMGAMES.COM"
+
+
+def _add_tx(c, acc, d, amount, op, desc, category, kind):
+    c.execute(
+        "INSERT INTO transactions(account_id, date, amount, currency, op_type, description, merchant, kind, category, "
+        "category_source, needs_review, dedupe_key) VALUES (?, ?, ?, 'KZT', ?, ?, ?, ?, ?, 'rule', 1, ?)",
+        (acc, d, amount, op, desc, desc, kind, category, f"{acc}{d}{amount}{desc}"),
+    )
+
+
+def test_transfer_matching_and_cashflow(conn):
+    conn.execute("INSERT INTO accounts(id, ext_key, bank, name, currency) VALUES (1,'a','halyk','H','KZT'), (2,'b','kaspi','K','KZT')")
+    _add_tx(conn, 1, "2026-10-08", -39400, "Перевод", "Перевод на другую карту", "Переводы людям", "expense")
+    _add_tx(conn, 2, "2026-10-09", 39400, "Пополнение", "С карты другого банка", "Пополнение с карты", "income")
+    _add_tx(conn, 2, "2026-10-10", 39400, "Пополнение", "С карты другого банка", "Пополнение с карты", "income")
+    _add_tx(conn, 2, "2026-10-11", -5000, "Покупка", "GLOVO", "Доставка еды", "expense")
+    assert match_internal_transfers(conn) == 1
+    kinds = [r["kind"] for r in conn.execute("SELECT kind FROM transactions ORDER BY id")]
+    assert kinds == ["transfer", "transfer", "income", "expense"]
+    cf = analytics.cashflow_by_month(conn)
+    row = cf[cf["month"] == "2026-10"].iloc[0]
+    assert (row["income"], row["expense"]) == (39400, 5000)
+
+
+def test_csfloat_inventory_parse(monkeypatch):
+    from budget.connectors import csfloat
+
+    class Resp:
+        status_code = 200
+
+        def json(self):
+            return [
+                {"market_hash_name": "Case A", "type_name": "Container", "reference": {"predicted_price": 77, "base_price": 70}},
+                {"market_hash_name": "Skin B", "type_name": "Skin", "reference": {"base_price": 1234}},
+                {"market_hash_name": "Medal C", "type_name": "Collectible", "reference": None},
+            ]
+
+    monkeypatch.setattr(csfloat.requests, "get", lambda *a, **k: Resp())
+    inv = csfloat.my_inventory("key")
+    assert [(i["name"], i["price_cents"]) for i in inv] == [("Case A", 77.0), ("Skin B", 1234.0), ("Medal C", None)]
+
+
+def _sec_html(rows: list[tuple[str, str, int]], as_of: str) -> bytes:
+    body = "".join(
+        f"<tr><td>{i}</td><td>{name}</td><td>адрес</td><td>{isin}</td><td>---</td><td>{q}</td><td>0</td>"
+        f"<td>---</td><td>0</td><td>---</td><td>---</td></tr>"
+        for i, (name, isin, q) in enumerate(rows, 1)
+    )
+    return (f"<html><title>Securities statement</title><p>Выписка с лицевого счета № 1 по состоянию на {as_of} 10:00:00</p>"
+            f"<table><tr><td>Сведения о держателе</td><td>ТЕСТ ТЕСТОВ</td></tr></table>"
+            f"<table><tbody>{body}</tbody></table></html>").encode()
+
+
+def test_securities_import(conn):
+    from budget import securities
+    conn.execute("INSERT INTO isin_map VALUES ('US67066G1040', 'NVDA', 'US', 'USD', 'NVIDIA')")  # без сети
+    first = _sec_html([("NVIDIA Corp.", "US67066G1040", 1), ('АО "Кселл"', "KZ1C00000876", 7)], "01.11.2026")
+    r = securities.import_html(conn, first)
+    assert r.status == "ok" and sorted(r.added) == ["KCEL × 7", "NVDA × 1"]
+    assert r.need_price == ["KCEL"]
+    assert securities.import_html(conn, first).status == "duplicate"
+
+    # свежая выписка: Kcell докупили, NVIDIA продали
+    r2 = securities.import_html(conn, _sec_html([('АО "Кселл"', "KZ1C00000876", 10)], "13.11.2026"))
+    assert r2.updated == ["KCEL: 7 → 10"] and r2.removed == ["NVDA"]
+    rows = conn.execute("SELECT ticker, market, currency, quantity FROM stock_positions").fetchall()
+    assert [tuple(r) for r in rows] == [("KCEL", "KZ", "KZT", 10.0)]
+
+    # старая выписка ничего не меняет
+    assert securities.import_html(conn, _sec_html([("X", "KZ1C00000876", 1)], "01.10.2026")).status == "older"
+
+
+def test_ai_tools_shape(conn):
+    from budget import ai
+    conn.execute("INSERT INTO accounts(id, ext_key, bank, name, currency) VALUES (1,'a','kaspi','Kaspi Gold *1','KZT')")
+    conn.execute("INSERT INTO balance_snapshots VALUES (1, '2026-11-13', 1000, 'statement')")
+    _add_tx(conn, 1, "2026-11-10", -500, "Покупка", "GLOVO", "Доставка еды", "expense")
+    conn.commit()
+    nw = ai.tool_get_net_worth({})
+    assert nw["total_kzt"] == 1000
+    found = ai.tool_find_transactions({"date_from": "", "date_to": "", "query": "glovo", "category": "", "kind": "", "limit": 10})
+    assert found["count"] == 1 and found["rows"][0]["amount_kzt"] == -500
+    spend = ai.tool_get_spending_by_category({"date_from": "2026-11-01", "date_to": "2026-11-30"})
+    assert spend == [{"category": "Доставка еды", "spent_kzt": 500, "count": 1}]
+    for tool in ai.TOOLS:  # схемы строгого режима: все поля обязательны, лишние запрещены
+        schema = tool["input_schema"]
+        assert schema["additionalProperties"] is False
+        assert set(schema["required"]) == set(schema["properties"])
+
+
+def test_ui_formatting_helpers():
+    import pandas as pd
+
+    from ui.common import PALETTE, fmt_short, month_label, text_on, top_n
+
+    assert fmt_short(1_983_419) == "1,98 млн ₸"
+    assert fmt_short(2_000_000) == "2 млн ₸"
+    assert fmt_short(450_400) == "450 тыс ₸"
+    assert fmt_short(-12_600) == "-13 тыс ₸"
+    assert fmt_short(None) == "—"
+    assert month_label("2026-11") == "ноя 2026"
+    # хвост сворачивается в «Остальное», сумма не теряется
+    s = pd.Series({"a": 50, "b": 40, "c": 5, "d": 3, "e": 2})
+    t = top_n(s, 2)
+    assert list(t.index) == ["a", "b", "Остальное"] and t.sum() == s.sum()
+    assert list(top_n(s, 4).index) == ["a", "b", "c", "d", "e"]  # одну строку не сворачиваем
+    # палитры тем: одинаковое число слотов, на жёлтом — тёмная подпись
+    assert len(PALETTE["light"]) == len(PALETTE["dark"]) == 8
+    assert text_on(PALETTE["light"][3]) == text_on(PALETTE["dark"][3]) == "#0b0b0b"
+    assert text_on(PALETTE["light"][0]) == "#ffffff"
+
+
+def test_theme_config_matches_palette():
+    """Цвета графиков в .streamlit/config.toml и в ui/common.py не должны разъезжаться."""
+    import tomllib
+    from pathlib import Path
+
+    from ui.common import PALETTE
+
+    cfg = tomllib.loads((Path(__file__).parent.parent / ".streamlit" / "config.toml").read_text(encoding="utf-8"))
+    for m in ("light", "dark"):
+        assert cfg["theme"][m]["chartCategoricalColors"] == PALETTE[m]
+        assert cfg["theme"][m]["primaryColor"] == PALETTE[m][0]
+
+
+def test_motion_css_matches_scripts():
+    """Классы и длительности в скриптах движения и в CSS не должны разъезжаться."""
+    from ui import common as ui
+
+    for cls in ("pf-out", "pf-in"):
+        assert f'"{cls}"' in ui._PAGE_FADE and f"html.{cls} " in ui._CSS
+    assert '"pf-ready"' in ui._PAGE_FADE and "html:not(.pf-ready) " in ui._CSS  # первая загрузка вкладки
+    assert f"opacity {ui.FADE_OUT_MS}ms" in ui._CSS
+    assert f"animation: pf-in {ui.FADE_IN_MS}ms" in ui._CSS
+    assert f"* {ui.STAGGER_MS}ms)" in ui._CSS
+    assert f":nth-child({ui.STAGGER_MAX}) {{ --pf-i: {ui.STAGGER_MAX - 1}; }}" in ui._CSS
+    assert f"const OUT_MS = {ui.FADE_OUT_MS}," in ui._PAGE_FADE
+    # класс pf-in живёт, пока не проявится последний блок страницы
+    assert f"IN_TOTAL_MS = {ui._FADE_IN_TOTAL_MS};" in ui._PAGE_FADE
+    assert ui._FADE_IN_TOTAL_MS >= ui.FADE_IN_MS + ui.STAGGER_MS * ui.STAGGER_MAX
+    assert f"const DUR_MS = {ui.COUNT_UP_MS};" in ui._COUNT_UP
+    for script, guard in ((ui._PAGE_FADE, "__pageFade"), (ui._COUNT_UP, "__countUp")):
+        assert f"if (window.{guard}) return;" in script  # ставится один раз на вкладку
+        assert "prefers-reduced-motion" in script
+        assert script in ui._SCRIPTS
+    assert "__" not in ui._CSS  # все метки шаблона подставлены
+    # анимации есть только там, где движение разрешено; у каждого вида анимации графика есть правило по ключу
+    head, _, motion = ui._CSS.partition("@media (prefers-reduced-motion: no-preference)")
+    assert "animation:" not in head and "animation:" in motion
+    for anim in ui.ANIMS:
+        assert f'[class*="st-key-{anim}_"]' in ui._CSS
+
+
+def test_ui_markup_helpers():
+    import pandas as pd
+
+    from ui.common import (
+        BAD, GOOD, REF_GRAY, _fresh_state, fmt_signed, md_plain, merged_periods, plural, rgba, shade, sparkline,
+    )
+
+    assert fmt_signed(12_400) == "+12 400 ₸" and fmt_signed(-3_100.4) == "−3 100 ₸"
+    # чужой текст в подписи кнопки: разметка и $-формулы экранируются
+    assert md_plain("Сколько $ ушло на *Steam* [2026]?") == r"Сколько \$ ушло на \*Steam\* \[2026\]?"
+    forms = ("счёт", "счёта", "счетов")
+    assert [plural(n, forms) for n in (1, 3, 6, 11, 21)] == ["1 счёт", "3 счёта", "6 счетов", "11 счетов", "21 счёт"]
+    assert rgba("#2a78d6", 0.3) == "rgba(42,120,214,0.3)"
+    assert shade("#ffffff", 0.5) == "#808080" and shade("#2a78d6", 0) == "#2a78d6"
+    # мини-график — маска в стиле элемента: встроенный SVG st.html вырезает
+    assert sparkline([5]) == ""
+    spark = sparkline([1, 3, 2], "good")
+    assert 'class="kpi-spark good"' in spark and "mask-image:url('data:image/svg+xml," in spark
+    assert "<svg" not in spark
+    assert spark.count('"') == 4  # кавычки только у атрибутов class и style: рисунок маски закодирован в URL
+    # свежесть: цвет точки всегда вместе с подписью словами
+    today = date(2026, 11, 20)
+    assert _fresh_state("2026-11-20", today) == (GOOD, "20.11 · сегодня")
+    assert _fresh_state("2026-11-13", today) == (GOOD, "13.11 · 7 дн. назад")
+    assert _fresh_state("2026-09-01", today)[0] == BAD
+    assert _fresh_state(None, today) == (REF_GRAY, "нет данных")
+    # периоды выписок: перекрытия и соседние дни склеиваются, разрыв остаётся разрывом
+    spans = merged_periods(pd.DataFrame({
+        "bank": ["Kaspi", "Kaspi", "Kaspi", "Halyk"],
+        "period_from": ["2026-01-01", "2026-02-01", "2026-06-01", "2026-03-01"],
+        "period_to": ["2026-01-31", "2026-03-15", "2026-06-30", "2026-03-31"],
+    }))
+    assert [(r.bank, f"{r.start:%d.%m}", f"{r.to:%d.%m}") for r in spans.itertuples()] == [
+        ("Kaspi", "01.01", "15.03"), ("Kaspi", "01.06", "30.06"), ("Halyk", "01.03", "31.03")]
+
+
+def test_sync_reports_steps(conn, monkeypatch):
+    """run_all сообщает о начале и итоге каждого шага; упавший шаг не останавливает остальные."""
+    from budget import sync
+
+    def boom(c):
+        raise RuntimeError("нет связи")
+
+    def skins(c, progress=None):
+        progress(0.5, "AK-47")
+        return "ок"
+
+    monkeypatch.setattr(sync, "sync_skins", skins)
+    monkeypatch.setattr(sync, "STEPS", [("Курсы", lambda c: "USD 500"), ("Binance", boom), ("Скины CS2", skins),
+                                        ("Акции", lambda c: "ок")])
+    events, progress = [], []
+    results = sync.run_all(conn, only=["Курсы", "Binance", "Скины CS2"],
+                           on_step=lambda *a: events.append(a), on_progress=lambda *a: progress.append(a))
+    failed = ("Binance", False, "RuntimeError: нет связи")
+    assert results == [("Курсы", True, "USD 500"), failed, ("Скины CS2", True, "ок")]
+    assert events == [("Курсы", None, ""), ("Курсы", True, "USD 500"), ("Binance", None, ""), failed,
+                      ("Скины CS2", None, ""), ("Скины CS2", True, "ок")]
+    assert progress == [(0.5, "AK-47")]
+    assert conn.execute("SELECT COUNT(*) n FROM sync_log").fetchone()["n"] == 3
+    assert [r[0] for r in sync.run_all(conn)] == ["Курсы", "Binance", "Скины CS2", "Акции"]  # без колбэков — как раньше
+
+
+def test_ai_streaming_turn(conn, monkeypatch):
+    """Стриминг: текст отдаётся по кускам, черновик перед инструментами сбрасывается, история только дописывается."""
+    from types import SimpleNamespace as NS
+
+    from budget import ai
+
+    class Stream:
+        def __init__(self, chunks, final):
+            self.chunks, self.final = chunks, final
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        @property
+        def text_stream(self):
+            return iter(self.chunks)
+
+        def get_final_message(self):
+            return self.final
+
+    calls = []
+
+    class Messages:
+        def stream(self, **params):
+            calls.append(params)
+            if len(calls) == 1:  # реплика и вызов инструмента
+                return Stream(["Сейчас ", "посмотрю."], NS(stop_reason="tool_use", content=[
+                    NS(type="text", text="Сейчас посмотрю."),
+                    NS(type="tool_use", id="t1", name="get_net_worth", input={})]))
+            return Stream(["Капитал ", "1 000 ₸"],
+                          NS(stop_reason="end_turn", content=[NS(type="text", text="Капитал 1 000 ₸")]))
+
+        def create(self, **params):
+            raise AssertionError("с on_text запрос должен стримиться")
+
+    monkeypatch.setattr(ai, "get_client", lambda: NS(beta=NS(messages=Messages())))
+    old = [{"role": "user", "content": "старый вопрос"}, {"role": "assistant", "content": "старый ответ"}]
+    history = [*old, {"role": "user", "content": "Сколько у меня денег?"}]
+    seen, tools = [], []
+    answer = ai.run_turn(history, "system", on_tool=lambda name, args: tools.append(name), on_text=seen.append)
+    assert answer == "Капитал 1 000 ₸"
+    # None — начало запроса к модели: черновик «Сейчас посмотрю.» в ответ не входит
+    assert seen == [None, "Сейчас ", "посмотрю.", None, "Капитал ", "1 000 ₸"]
+    assert tools == ["get_net_worth"]
+    assert history[:2] == old and [m["role"] for m in history[2:]] == ["user", "assistant", "user", "assistant"]
+    assert history[4]["content"][0]["type"] == "tool_result" and history[4]["content"][0]["tool_use_id"] == "t1"
+    assert all(c["model"] == ai.MODEL and c["betas"] == ai.BETAS and c["fallbacks"] == ai.FALLBACKS for c in calls)
+
+    # вызов инструмента, оборванный на лимите длины, не выполняется; незавершённый ход убирается из истории
+    class Cut:
+        def stream(self, **params):
+            return Stream([], NS(stop_reason="max_tokens", content=[
+                NS(type="tool_use", id="t9", name="get_net_worth", input={})]))
+
+    monkeypatch.setattr(ai, "get_client", lambda: NS(beta=NS(messages=Cut())))
+    history = [*old, {"role": "user", "content": "вопрос"}]
+    with pytest.raises(ai.AIUnavailable):
+        ai.run_turn(history, "system", on_tool=lambda name, args: tools.append(name), on_text=seen.append)
+    assert history == old and tools == ["get_net_worth"]
+
+    # без on_text — обычный запрос, как раньше
+    class Plain:
+        def create(self, **params):
+            return NS(stop_reason="end_turn", content=[NS(type="text", text="ок")])
+
+    monkeypatch.setattr(ai, "get_client", lambda: NS(beta=NS(messages=Plain())))
+    assert ai.run_turn([{"role": "user", "content": "вопрос"}], "system") == "ок"
+
+
+def test_ai_chat_survives_restart(conn, monkeypatch):
+    """Диалог сохраняется и после перезапуска уходит в API тем же: системный промпт и история байт в байт,
+    блоки размышлений с подписями на месте, новый вопрос только дописывается."""
+    import json
+    from datetime import datetime
+    from types import SimpleNamespace as NS
+
+    from anthropic.types.beta import BetaTextBlock, BetaThinkingBlock, BetaToolUseBlock
+
+    from budget import ai, chats
+
+    sent = []
+
+    class Messages:
+        def create(self, **params):
+            sent.append(json.dumps({"system": params["system"], "messages": params["messages"]}, ensure_ascii=False))
+            think = BetaThinkingBlock(type="thinking", thinking="", signature=f"sig{len(sent)}")
+            if len(sent) == 1:
+                return NS(stop_reason="tool_use", content=[
+                    think, BetaToolUseBlock(type="tool_use", id="t1", name="get_net_worth", input={})])
+            return NS(stop_reason="end_turn", content=[think, BetaTextBlock(type="text", text=f"Ответ {len(sent)}")])
+
+    monkeypatch.setattr(ai, "get_client", lambda: NS(beta=NS(messages=Messages())))
+    day1, day2 = date(2026, 11, 19), date(2026, 11, 20)
+    system = ai.build_system(day1)
+    history = [ai.user_message("Сколько у меня денег?", day1, day1)]
+    assert history == [{"role": "user", "content": "Сколько у меня денег?"}]   # в тот же день — без пометки
+    assert ai.run_turn(history, system) == "Ответ 2"
+    # ответы модели лежат в истории обычными словарями, подпись размышлений не тронута
+    assert history[1]["content"] == [{"type": "thinking", "thinking": "", "signature": "sig1"},
+                                      {"type": "tool_use", "id": "t1", "name": "get_net_worth", "input": {}}]
+    display = [{"role": "user", "text": "Сколько у меня денег?"}, {"role": "assistant", "text": "Ответ 2", "tools": []}]
+    cid = chats.save(conn, None, system=system, history=history, display=display, now=datetime(2026, 11, 19, 21, 5))
+    conn.commit()
+    before = json.dumps(history, ensure_ascii=False)
+
+    # «перезапуск»: беседа читается из базы и продолжается на следующий день
+    chat = chats.load(conn, cid)
+    assert (chat["system"], chat["display"], chat["day"]) == (system, display, day1)
+    restored = chat["history"]
+    assert json.dumps(restored, ensure_ascii=False) == before
+    restored.append(ai.user_message("А сегодня?", day2, chat["day"]))
+    note, question = restored[-1]["content"]   # дата сменилась: перед вопросом — пометка приложения
+    assert "20.11.2026" in note["text"] and question == {"type": "text", "text": "А сегодня?"}
+    assert ai.run_turn(restored, chat["system"]) == "Ответ 3"
+    first, third = json.loads(sent[0]), json.loads(sent[2])
+    assert third["system"] == first["system"] == system
+    assert json.dumps(third["messages"][:4], ensure_ascii=False) == before and len(third["messages"]) == 5
+
+    display += [{"role": "user", "text": "А сегодня?"}, {"role": "assistant", "text": "Ответ 3", "tools": []}]
+    assert chats.save(conn, cid, system=system, history=restored, display=display, now=datetime(2026, 11, 20, 9)) == cid
+    assert chats.recent(conn) == [{"id": cid, "title": "Сколько у меня денег?", "updated_at": "2026-11-20 09:00:00"}]
+
+    # набор инструментов изменился — подписи старых размышлений к нему не подходят: история открывается без них
+    monkeypatch.setattr(ai, "TOOLS", ai.TOOLS[::-1])   # порядок инструментов не в счёт
+    assert chats.load(conn, cid)["history"] == restored
+    monkeypatch.setattr(ai, "TOOLS", ai.TOOLS[:-1])
+    kinds = [b["type"] for m in chats.load(conn, cid)["history"] if m["role"] == "assistant" for b in m["content"]]
+    assert kinds == ["tool_use", "text", "text"]
+
+    # хранятся только последние KEEP диалогов; название — начало первого вопроса одной строкой
+    for n in range(chats.KEEP + 1):
+        chats.save(conn, None, system="s", history=[], now=datetime(2026, 11, 21, 10, n),
+                   display=[{"role": "user", "text": f"  вопрос\n{n} " + "х" * 80}])
+    newest = chats.recent(conn)
+    assert len(newest) == chats.KEEP and chats.load(conn, cid) is None
+    top = newest[0]
+    assert top["title"].startswith(f"вопрос {chats.KEEP} ххх") and top["title"].endswith("…")
+    assert len(top["title"]) == chats.TITLE_LEN
+    # диалог удалили (например, в другой вкладке), а открытая вкладка его сохраняет — он создаётся заново,
+    # под новым номером: старый номер не переиспользуется
+    chats.delete(conn, top["id"])
+    assert chats.load(conn, top["id"]) is None
+    again = chats.save(conn, top["id"], system="s", history=[], display=[{"role": "user", "text": "снова"}])
+    assert again > top["id"] and chats.load(conn, again)["title"] == "снова"
+
+
+def test_launcher_app_window_and_icon(tmp_path):
+    """Ярлык открывает окно-приложение только у браузеров на Chromium; значок рисуется нужного размера."""
+    import importlib.machinery
+    import importlib.util
+    from pathlib import Path
+
+    loader = importlib.machinery.SourceFileLoader("launch", str(Path(__file__).parent.parent / "launch.pyw"))
+    launch = importlib.util.module_from_spec(importlib.util.spec_from_loader("launch", loader))
+    loader.exec_module(launch)
+    chrome = tmp_path / "chrome.exe"
+    chrome.write_bytes(b"")
+    firefox = tmp_path / "firefox.exe"
+    firefox.write_bytes(b"")
+    url = "http://127.0.0.1:8501"
+    assert launch.app_command(chrome, url, (1440, 900)) == [str(chrome), f"--app={url}", "--window-size=1440,900"]
+    assert launch.app_command(chrome, url) == [str(chrome), f"--app={url}"]
+    assert launch.app_command(firefox, url) is None          # Firefox режима --app не знает
+    assert launch.app_command(tmp_path / "msedge.exe", url) is None   # браузера нет на диске
+    assert launch.app_command(None, url) is None
+    img = launch.draw_icon(48)
+    assert img.size == (48, 48) and img.getpixel((0, 0))[3] == 0      # углы скруглены (прозрачные)
+    assert min(img.getpixel((24, 30))[:3]) >= 245                     # ножка знака ₸ белая
+
+
+def test_backup_roundtrip(tmp_path, monkeypatch):
+    import sqlite3
+
+    from budget import backup
+    try:
+        backup.find_7z()
+    except backup.BackupError:
+        pytest.skip("нет 7-Zip")
+    src = tmp_path / "src.db"
+    c = db.connect(src)
+    c.execute("INSERT INTO settings(key, value) VALUES ('steam_id', 'секрет-123')")
+    c.commit()
+    c.close()
+    arc = tmp_path / "b" / "budget.db.7z"
+    pwd = "тестовый пароль 'с апострофом' & пробелами %PATH%"
+    with pytest.raises(backup.BackupError, match="символа"):
+        backup.create(src, arc, password='с "кавычкой"')
+    backup.create(src, arc, password=pwd)
+    raw = arc.read_bytes()
+    assert raw[:6] == b"7z\xbc\xaf\x27\x1c"
+    assert b"steam_id" not in raw and b"budget" not in raw       # содержимое и имена файлов зашифрованы
+    with pytest.raises(backup.BackupError, match="Неверный пароль"):
+        backup.extract(arc, tmp_path / "bad", password="wrong password!!")
+    target = tmp_path / "data" / "budget.db"
+    target.parent.mkdir()
+    target.write_bytes(b"old")
+    old = backup.restore(arc, target, password=pwd)
+    assert old.read_bytes() == b"old"                            # прежняя база не потеряна
+    c = sqlite3.connect(target)
+    assert c.execute("SELECT value FROM settings WHERE key='steam_id'").fetchone()[0] == "секрет-123"
+    c.close()
+    monkeypatch.setattr(backup.secrets, "get", lambda name: None)
+    with pytest.raises(backup.BackupError, match="не задан"):
+        backup.create(src, arc)

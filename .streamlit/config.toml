@@ -1,0 +1,52 @@
+[server]
+# Только этот компьютер. Для телефона — `tailscale serve --bg 8501` (см. README)
+address = "127.0.0.1"
+port = 8501
+headless = true
+maxUploadSize = 50
+
+[browser]
+gatherUsageStats = false
+
+[client]
+# Меню ⋮ остаётся только с переключателем темы (пункты меню заданы в app.py)
+toolbarMode = "minimal"
+
+# --- Оформление ----------------------------------------------------------------
+# Две темы: светлая и тёмная. Выбор — меню ⋮ справа вверху → System / Light / Dark.
+# По умолчанию тема следует за системной темой Windows.
+# Цвета графиков — та же палитра, что в ui/common.py (PALETTE): у каждой темы свои шаги.
+
+[theme]
+baseRadius = "0.75rem"
+buttonRadius = "0.6rem"
+headingFontWeights = [700, 650, 600, 600, 600, 600]
+headingFontSizes = ["2.25rem", "1.6rem", "1.3rem", "1.1rem", "1rem", "0.9rem"]
+metricValueFontSize = "1.75rem"
+showSidebarBorder = false
+
+[theme.light]
+primaryColor = "#2a78d6"
+backgroundColor = "#f6f6f3"
+secondaryBackgroundColor = "#ecebe7"
+textColor = "#1f1e1c"
+borderColor = "#e1e0d9"
+dataframeBorderColor = "#e8e7e1"
+chartCategoricalColors = ["#2a78d6", "#eb6834", "#1baf7a", "#eda100", "#e87ba4", "#008300", "#6250d6", "#e34948"]
+
+[theme.light.sidebar]
+backgroundColor = "#eeede9"
+secondaryBackgroundColor = "#e4e3de"
+
+[theme.dark]
+primaryColor = "#3987e5"
+backgroundColor = "#121211"
+secondaryBackgroundColor = "#242422"
+textColor = "#f0efec"
+borderColor = "#2f2f2c"
+dataframeBorderColor = "#2a2a28"
+chartCategoricalColors = ["#3987e5", "#d95926", "#199e70", "#c98500", "#d55181", "#008300", "#9085e9", "#e66767"]
+
+[theme.dark.sidebar]
+backgroundColor = "#1a1a19"
+secondaryBackgroundColor = "#262624"

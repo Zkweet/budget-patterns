@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="32" height="32">
+  <!-- Та же геометрия и цвета рисуются в ui/icon.ico и ui/icon.png (launch.pyw, draw_icon) -->
+  <defs>
+    <linearGradient id="g" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#3987e5"/>
+      <stop offset="1" stop-color="#1c5cab"/>
+    </linearGradient>
+  </defs>
+  <rect width="32" height="32" rx="8" fill="url(#g)"/>
+  <rect x="9" y="7.5" width="14" height="2.8" rx="1.4" fill="#ffffff"/>
+  <rect x="9" y="12.4" width="14" height="2.8" rx="1.4" fill="#ffffff"/>
+  <rect x="14.6" y="12.4" width="2.8" height="12.1" rx="1.4" fill="#ffffff"/>
+</svg>
