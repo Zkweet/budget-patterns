@@ -3,6 +3,8 @@ __pycache__/
 .pytest_cache/
 # личные данные никогда не коммитим
 data/
+# кроме снимков синтетических тестов: без них тесты-снимки не запускаются
+!tests/data/
 *.pdf
 *.db
 .claude/settings.local.json

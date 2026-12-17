@@ -1,0 +1,371 @@
+{
+ "after_import": {
+  "accounts": [
+   {
+    "bank": "halyk",
+    "currency": "KZT",
+    "id": 1,
+    "name": "Halyk *0001"
+   },
+   {
+    "bank": "kaspi",
+    "currency": "KZT",
+    "id": 2,
+    "name": "Kaspi Gold *0002"
+   }
+  ],
+  "balances": [
+   {
+    "account_id": 1,
+    "balance": 55600.0,
+    "date": "2026-10-31",
+    "source": "statement"
+   },
+   {
+    "account_id": 2,
+    "balance": 38200.0,
+    "date": "2026-10-31",
+    "source": "statement"
+   }
+  ],
+  "rules": [],
+  "statements": [
+   {
+    "bank": "halyk",
+    "check_note": "Halyk *0001: расхождение -5 000.00 KZT",
+    "check_status": "mismatch",
+    "id": 1,
+    "period_from": "2026-10-01",
+    "period_to": "2026-10-31",
+    "tx_dup": 0,
+    "tx_new": 4
+   },
+   {
+    "bank": "kaspi",
+    "check_note": "Kaspi Gold *0002: расхождение -800.00 KZT",
+    "check_status": "mismatch",
+    "id": 2,
+    "period_from": "2026-10-01",
+    "period_to": "2026-10-31",
+    "tx_dup": 0,
+    "tx_new": 3
+   }
+  ],
+  "transactions": [
+   {
+    "account_id": 1,
+    "amount": -39400.0,
+    "category": "Свои счета",
+    "category_source": "match",
+    "date": "2026-10-08",
+    "description": "Перевод на карту, счёт KZ…0001",
+    "id": 1,
+    "kind": "transfer",
+    "merchant": "",
+    "needs_review": 0,
+    "op_type": "Перевод",
+    "paired": 1
+   },
+   {
+    "account_id": 1,
+    "amount": -5000.0,
+    "category": "Доставка еды",
+    "category_source": "rule",
+    "date": "2026-10-09",
+    "description": "GLOVO",
+    "id": 2,
+    "kind": "expense",
+    "merchant": "GLOVO",
+    "needs_review": 0,
+    "op_type": "Покупка",
+    "paired": 0
+   },
+   {
+    "account_id": 1,
+    "amount": -5000.0,
+    "category": "Доставка еды",
+    "category_source": "rule",
+    "date": "2026-10-09",
+    "description": "GLOVO",
+    "id": 3,
+    "kind": "expense",
+    "merchant": "GLOVO",
+    "needs_review": 0,
+    "op_type": "Покупка",
+    "paired": 0
+   },
+   {
+    "account_id": 1,
+    "amount": 0.0,
+    "category": null,
+    "category_source": null,
+    "date": "2026-10-10",
+    "description": "TEST",
+    "id": 4,
+    "kind": "expense",
+    "merchant": "UNKNOWN SHOP",
+    "needs_review": 0,
+    "op_type": "Покупка",
+    "paired": 0
+   },
+   {
+    "account_id": 2,
+    "amount": 39400.0,
+    "category": "Свои счета",
+    "category_source": "match",
+    "date": "2026-10-09",
+    "description": "С карты другого банка",
+    "id": 5,
+    "kind": "transfer",
+    "merchant": "",
+    "needs_review": 0,
+    "op_type": "Пополнение",
+    "paired": 1
+   },
+   {
+    "account_id": 2,
+    "amount": -1200.0,
+    "category": null,
+    "category_source": null,
+    "date": "2026-10-12",
+    "description": "COFFEE POINT",
+    "id": 6,
+    "kind": "expense",
+    "merchant": "COFFEE POINT",
+    "needs_review": 0,
+    "op_type": "Покупка",
+    "paired": 0
+   },
+   {
+    "account_id": 2,
+    "amount": -800.0,
+    "category": null,
+    "category_source": null,
+    "date": "2026-10-13",
+    "description": "UNKNOWN SHOP",
+    "id": 7,
+    "kind": "expense",
+    "merchant": "UNKNOWN SHOP",
+    "needs_review": 0,
+    "op_type": "Покупка",
+    "paired": 0
+   }
+  ]
+ },
+ "applied": 2,
+ "final": {
+  "accounts": [
+   {
+    "bank": "halyk",
+    "currency": "KZT",
+    "id": 1,
+    "name": "Halyk *0001"
+   },
+   {
+    "bank": "kaspi",
+    "currency": "KZT",
+    "id": 2,
+    "name": "Kaspi Gold *0002"
+   }
+  ],
+  "balances": [
+   {
+    "account_id": 1,
+    "balance": 55600.0,
+    "date": "2026-10-31",
+    "source": "statement"
+   },
+   {
+    "account_id": 2,
+    "balance": 38200.0,
+    "date": "2026-10-31",
+    "source": "statement"
+   }
+  ],
+  "rules": [
+   {
+    "category": "Кафе",
+    "kind": "expense",
+    "merchant": "COFFEE POINT",
+    "source": "ai"
+   },
+   {
+    "category": "Разное",
+    "kind": "expense",
+    "merchant": "UNKNOWN SHOP",
+    "source": "user"
+   }
+  ],
+  "statements": [
+   {
+    "bank": "halyk",
+    "check_note": "Halyk *0001: расхождение -5 000.00 KZT",
+    "check_status": "mismatch",
+    "id": 1,
+    "period_from": "2026-10-01",
+    "period_to": "2026-10-31",
+    "tx_dup": 0,
+    "tx_new": 4
+   },
+   {
+    "bank": "kaspi",
+    "check_note": "Kaspi Gold *0002: расхождение -800.00 KZT",
+    "check_status": "mismatch",
+    "id": 2,
+    "period_from": "2026-10-01",
+    "period_to": "2026-10-31",
+    "tx_dup": 0,
+    "tx_new": 3
+   }
+  ],
+  "transactions": [
+   {
+    "account_id": 1,
+    "amount": -39400.0,
+    "category": "Свои счета",
+    "category_source": "match",
+    "date": "2026-10-08",
+    "description": "Перевод на карту, счёт KZ…0001",
+    "id": 1,
+    "kind": "transfer",
+    "merchant": "",
+    "needs_review": 0,
+    "op_type": "Перевод",
+    "paired": 1
+   },
+   {
+    "account_id": 1,
+    "amount": -5000.0,
+    "category": "Доставка еды",
+    "category_source": "rule",
+    "date": "2026-10-09",
+    "description": "GLOVO",
+    "id": 2,
+    "kind": "expense",
+    "merchant": "GLOVO",
+    "needs_review": 0,
+    "op_type": "Покупка",
+    "paired": 0
+   },
+   {
+    "account_id": 1,
+    "amount": -5000.0,
+    "category": "Доставка еды",
+    "category_source": "rule",
+    "date": "2026-10-09",
+    "description": "GLOVO",
+    "id": 3,
+    "kind": "expense",
+    "merchant": "GLOVO",
+    "needs_review": 0,
+    "op_type": "Покупка",
+    "paired": 0
+   },
+   {
+    "account_id": 1,
+    "amount": 0.0,
+    "category": "Разное",
+    "category_source": "user",
+    "date": "2026-10-10",
+    "description": "TEST",
+    "id": 4,
+    "kind": "expense",
+    "merchant": "UNKNOWN SHOP",
+    "needs_review": 0,
+    "op_type": "Покупка",
+    "paired": 0
+   },
+   {
+    "account_id": 2,
+    "amount": 39400.0,
+    "category": "Свои счета",
+    "category_source": "match",
+    "date": "2026-10-09",
+    "description": "С карты другого банка",
+    "id": 5,
+    "kind": "transfer",
+    "merchant": "",
+    "needs_review": 0,
+    "op_type": "Пополнение",
+    "paired": 1
+   },
+   {
+    "account_id": 2,
+    "amount": -1200.0,
+    "category": "Кафе",
+    "category_source": "ai",
+    "date": "2026-10-12",
+    "description": "COFFEE POINT",
+    "id": 6,
+    "kind": "expense",
+    "merchant": "COFFEE POINT",
+    "needs_review": 0,
+    "op_type": "Покупка",
+    "paired": 0
+   },
+   {
+    "account_id": 2,
+    "amount": -800.0,
+    "category": "Разное",
+    "category_source": "user",
+    "date": "2026-10-13",
+    "description": "UNKNOWN SHOP",
+    "id": 7,
+    "kind": "expense",
+    "merchant": "UNKNOWN SHOP",
+    "needs_review": 0,
+    "op_type": "Покупка",
+    "paired": 0
+   }
+  ]
+ },
+ "import": [
+  {
+   "bank": "Halyk",
+   "checks": [
+    "mismatch"
+   ],
+   "dup": 0,
+   "matched": 0,
+   "new": 4,
+   "notes": [],
+   "period": "01.10.2026 – 31.10.2026",
+   "status": "ok"
+  },
+  {
+   "bank": "Kaspi",
+   "checks": [
+    "mismatch"
+   ],
+   "dup": 0,
+   "matched": 1,
+   "new": 3,
+   "notes": [],
+   "period": "01.10.2026 – 31.10.2026",
+   "status": "ok"
+  },
+  {
+   "bank": "",
+   "checks": [],
+   "dup": 0,
+   "matched": 0,
+   "new": 0,
+   "notes": [
+    "Этот файл уже загружен"
+   ],
+   "period": "",
+   "status": "duplicate"
+  },
+  {
+   "bank": "",
+   "checks": [],
+   "dup": 0,
+   "matched": 0,
+   "new": 0,
+   "notes": [],
+   "period": "",
+   "status": "error"
+  }
+ ],
+ "reclassified": 1
+}
