@@ -173,15 +173,6 @@ class KeywordRule(Rule):
         return None
 
 
-class IncomingPurchaseRule(Rule):
-    """Плюс по покупке — возврат или курсовая разница: это расход без категории."""
-
-    def check(self, op):
-        if op.default_kind == "income" and re.search(r"покупка", op.op_type or "", re.I):
-            return Classification("expense", None, "rule", False)
-        return None
-
-
 class PersonTransferRule(Rule):
     """Переводы людям в Kaspi: это может быть и P2P-покупка крипты — пусть человек посмотрит."""
 
@@ -214,7 +205,6 @@ def default_chain(conn: sqlite3.Connection) -> Rule:
         SystemRegexRule(),
         MerchantRule(conn),
         KeywordRule(),
-        IncomingPurchaseRule(),
         PersonTransferRule(),
         UnrecognizedRule(),
     )
