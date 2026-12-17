@@ -860,3 +860,11 @@ def test_rule_chain_is_extensible():
     assert chain.handle(Operation("Покупка", "???", "", -100)).category is None
     with pytest.raises(LookupError):
         build_chain(TaxRule()).handle(Operation("Покупка", "???", "", -100))
+
+
+def test_import_flow_matches_snapshot(monkeypatch):
+    """Импорт, дубли, свои переводы, правила и перекатегоризация дают ту же базу, что в точке before."""
+    from tests import import_flow
+    expected = json.loads((Path(__file__).parent / "data" / "import_flow_before.json").read_text(encoding="utf-8"))
+    actual = json.loads(json.dumps(import_flow.run(monkeypatch.setattr), ensure_ascii=False))
+    assert actual == expected
