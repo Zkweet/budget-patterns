@@ -36,11 +36,16 @@ def fetch_rates(day: date) -> dict[str, float]:
 def update(conn: sqlite3.Connection, day: date | None = None) -> dict[str, float]:
     day = day or date.today()
     rates = fetch_rates(day)
+    save_rates(conn, day, rates)
+    return rates
+
+
+def save_rates(conn: sqlite3.Connection, day: date, rates: dict[str, float]) -> None:
+    """Курсы на день: {валюта: тенге за 1 единицу}. Повторная запись за тот же день заменяет курс."""
     conn.executemany(
         "INSERT OR REPLACE INTO fx_rates(date, currency, rate_kzt) VALUES (?, ?, ?)",
         [(day.isoformat(), c, r) for c, r in rates.items()],
     )
-    return rates
 
 
 def rate(conn: sqlite3.Connection, currency: str, on: str | None = None) -> float | None:

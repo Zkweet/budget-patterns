@@ -912,6 +912,25 @@ def test_import_flow_matches_snapshot(monkeypatch):
     assert actual == expected
 
 
+def test_importer_takes_parser_without_patching(conn):
+    """Разбор файла передаётся фасаду импорта параметром — так демо-база грузит синтетические выписки."""
+    from budget.importer import StatementImporter
+    from tests import import_flow
+    statements = {b"halyk": import_flow.halyk(), b"kaspi": import_flow.kaspi()}
+    importer = StatementImporter(conn, parse=statements.__getitem__)
+    first, second = importer.import_pdf(b"halyk", "h.pdf"), importer.import_pdf(b"kaspi", "k.pdf")
+    assert (first.status, first.new, second.new, second.transfers_matched) == ("ok", 4, 3, 1)
+    assert importer.import_pdf(b"halyk", "h.pdf").status == "duplicate"
+
+
+def test_fx_save_rates_replaces_day(conn):
+    from datetime import date
+    from budget.connectors import fx_nbk
+    fx_nbk.save_rates(conn, date(2026, 10, 1), {"USD": 500.0, "EUR": 540.0})
+    fx_nbk.save_rates(conn, date(2026, 10, 1), {"USD": 505.0})
+    assert fx_nbk.rate(conn, "USD", "2026-10-02") == 505.0 and fx_nbk.rate(conn, "EUR") == 540.0
+
+
 def test_transaction_repository_keeps_manual_and_private_rules(conn):
     """Правила не трогают ручные категории; Claude не получает входящие переводы от людей."""
     from budget.repositories import NewTransaction, TransactionRepository

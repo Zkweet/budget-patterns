@@ -6,6 +6,7 @@ import re
 import sqlite3
 from collections import Counter
 from dataclasses import dataclass, field
+from typing import Callable
 
 from .categorize import classify
 from .money import account_key, file_hash
@@ -61,8 +62,11 @@ class StatementImporter:
     """Facade: одна операция «загрузить выписку» поверх разбора PDF, сверки, репозиториев, категоризации и
     поиска своих переводов. Страница «Выписки» знает только import_pdf()."""
 
-    def __init__(self, conn: sqlite3.Connection) -> None:
+    def __init__(self, conn: sqlite3.Connection, parse: Callable[[bytes], ParsedStatement] | None = None) -> None:
+        """parse — разбор файла в ParsedStatement; по умолчанию PDF-выписка (parse_pdf).
+        Демо-база и тесты передают сюда готовые синтетические выписки."""
         self.conn = conn
+        self.parse = parse or parse_pdf
         self.statements = StatementRepository(conn)
         self.accounts = AccountRepository(conn)
         self.transactions = TransactionRepository(conn)
@@ -75,7 +79,7 @@ class StatementImporter:
             res.notes.append("Этот файл уже загружен")
             return res
         try:
-            st = parse_pdf(data)
+            st = self.parse(data)
         except Exception as e:
             res.status, res.error = "error", str(e)
             return res
