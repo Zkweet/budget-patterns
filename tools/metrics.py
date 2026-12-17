@@ -14,7 +14,7 @@ import ast
 import sys
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent.parent
+ROOT = Path.cwd()   # запускать из корня проекта (или из копии на нужном теге, см. docs/metrics.md)
 PACKAGES = ("budget", "ui")
 
 # Узлы, каждый из которых добавляет одну ветку (так же считает radon)
@@ -123,7 +123,10 @@ def collect(targets: list[str]) -> list[Path]:
 def main(argv: list[str]) -> None:
     per_function = "--functions" in argv
     targets = [a for a in argv if not a.startswith("--")]
-    stats = analyse(collect(targets) if targets else collect([]))
+    stats = analyse(collect([]))   # связность считается по всему проекту, а показываются только нужные модули
+    if targets:
+        shown = {module_name(path) for path in collect(targets)}
+        stats = {name: s for name, s in stats.items() if name in shown}
     if per_function:
         print("| Модуль | Функция | Сложность | Строк |\n|---|---|---|---|")
         for name, s in stats.items():
