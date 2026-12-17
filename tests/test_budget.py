@@ -903,3 +903,43 @@ def test_merchant_rule_works_with_any_repository():
     rule = MerchantRule(InMemoryRules())
     assert rule.check(Operation("Покупка", "COFFEE", "COFFEE", -900)) == ("expense", "Кафе", "user", False)
     assert rule.check(Operation("Покупка", "OTHER", "OTHER", -900)) is None
+
+
+@pytest.fixture
+def memory_keyring():
+    """Хранилище keyring в памяти: настоящие ключи не читаются и не пишутся."""
+    import keyring
+    from keyring.backend import KeyringBackend
+
+    class Memory(KeyringBackend):
+        priority = 1
+        store: dict = {}
+
+        def get_password(self, service, name):
+            return self.store.get((service, name))
+
+        def set_password(self, service, name, value):
+            self.store[(service, name)] = value
+
+        def delete_password(self, service, name):
+            self.store.pop((service, name), None)
+
+    previous = keyring.get_keyring()
+    keyring.set_keyring(Memory())
+    yield Memory.store
+    keyring.set_keyring(previous)
+    Memory.store.clear()
+
+
+def test_new_anthropic_key_is_used_without_restart(memory_keyring):
+    """Ключ, сохранённый в Настройках, работает сразу; без ключа AI недоступен с понятным сообщением."""
+    from budget import ai, secrets
+    with pytest.raises(ai.AIUnavailable):
+        ai.get_client()
+    secrets.set("anthropic_api_key", "test-key-1 ")
+    assert ai.get_client().api_key == "test-key-1"
+    secrets.set("anthropic_api_key", "test-key-2")
+    assert ai.get_client().api_key == "test-key-2"
+    secrets.delete("anthropic_api_key")
+    with pytest.raises(ai.AIUnavailable):
+        ai.get_client()
