@@ -800,3 +800,47 @@ def test_skins_source_uses_injected_strategies(conn, monkeypatch):
     assert holdings(conn, "skins") == [("Case", 2.0, 1.0, "USD", 1000.0, {})]
     with pytest.raises(RuntimeError, match="Основная не отдал инвентарь \\(нет доступа\\), а нет доступа"):
         SkinsSource(Broken(), Broken()).run(conn)
+
+
+# --- Категоризация: результат classify() для каждой ветки (снято на точке before) -----------------------------
+# Порядок проверок важен: родные → системные правила → правила по мерчанту → ключевые слова → переводы людям.
+
+CLASSIFY_CASES = [
+    (("Перевод", "Перевод от Иванова А.", "", 5000), ("income", "Помощь от семьи", "rule", False)),
+    (("Перевод", "Перевод Иванова А.", "", -5000), ("expense", "Переводы людям", "rule", True)),
+    (("Перевод на свой счет", "На Kaspi Депозит", "", -1), ("transfer", "Свои счета", "rule", False)),
+    (("Transfers", "Transfer on the card on kaspi.kz", "", -1000), ("transfer", "Свои счета", "rule", False)),
+    (("Interest", "Kaspi Deposit Interest", "", 105), ("income", "Проценты и кешбэк", "rule", False)),
+    (("Покупка", "Возврат ARBUZ", "ARBUZ", 300), ("expense", "Продукты", "rule", False)),
+    (("Пополнение", "Возврат денег", "", 300), ("income", "Возвраты", "rule", False)),
+    (("Пополнение", "Взнос наличных в Kaspi банкомате", "", 1000), ("expense", "Наличные", "rule", False)),
+    (("Перевод", "Перевод валюты USD на счет", "", -100), ("transfer", "Обмен валют", "rule", False)),
+    (("Перевод", "Покупка цифровых активов", "", -1), ("invest", "Крипта", "rule", False)),
+    (("Покупка", "CSFLOAT INC.", "CSFLOAT INC.", -1), ("invest", "Скины", "rule", False)),
+    (("Покупка", "STEAMGAMES.COM", "STEAMGAMES.COM", -1), ("expense", "Игры", "rule", False)),
+    (("Комиссия", "Ежемесячная комиссия", "", -50), ("expense", "Комиссии банка", "rule", False)),
+    (("Снятие", "Снятие наличных", "", -5000), ("expense", "Наличные", "rule", False)),
+    (("Пополнение", "С карты другого банка", "", 5), ("income", "Пополнение с карты", "rule", True)),
+    (("Перевод", "Перевод на другую карту", "", -5), ("expense", "Переводы людям", "rule", True)),
+    (("Поступление", "Поступление на счет", "", 500), ("income", "Поступления", "rule", False)),
+    (("Покупка", "MY CAFE", "MY CAFE", -1500), ("expense", "Кафе и рестораны", "user", False)),
+    (("Покупка", "GLOVO", "GLOVO", -1500), ("expense", "Подарки", "ai", False)),       # правило мерчанта важнее слов
+    (("Покупка", "WOLT", "WOLT", -1500), ("expense", "Доставка еды", "rule", False)),
+    (("Платеж", "Beeline", "BEELINE", -2000), ("expense", "Связь и интернет", "rule", False)),
+    (("Покупка", "Some Service Курсовая разница", "SOME SERVICE", 10), ("expense", None, "rule", False)),
+    (("Покупка", "UNKNOWN PLACE", "UNKNOWN PLACE", -1), ("expense", None, "rule", False)),
+    (("Перевод", "Алия Б.", "АЛИЯ Б.", -3000), ("expense", "Переводы людям", "rule", True)),
+    (("Перевод", "Алия Б.", "АЛИЯ Б.", 3000), ("income", "Поступления", "rule", True)),
+    (("Пополнение", "Пополнение.", "ПОПОЛНЕНИЕ.", 12), ("income", None, "rule", False)),
+    (("Разное", "Magnum возврат", "MAGNUM", 200), ("income", None, "rule", False)),
+    (("Разное", "Magnum", "MAGNUM", -200), ("expense", "Продукты", "rule", False)),
+    (("Покупка", "Glovo", "", -100), ("expense", "Доставка еды", "rule", False)),
+]
+
+
+@pytest.mark.parametrize("operation, expected", CLASSIFY_CASES)
+def test_classify_every_branch(conn, operation, expected):
+    db.set_setting(conn, "family_senders", "Иванова А., Петров")
+    conn.execute("INSERT INTO merchant_rules VALUES ('MY CAFE', 'Кафе и рестораны', 'expense', 'user')")
+    conn.execute("INSERT INTO merchant_rules VALUES ('GLOVO', 'Подарки', 'expense', 'ai')")
+    assert tuple(classify(conn, *operation)) == expected
