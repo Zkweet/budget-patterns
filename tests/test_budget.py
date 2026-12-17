@@ -1,5 +1,7 @@
 """Тесты на синтетических данных (никаких настоящих выписок в репозитории)."""
+import json
 from datetime import date
+from pathlib import Path
 
 import pytest
 
@@ -599,3 +601,41 @@ def test_backup_roundtrip(tmp_path, monkeypatch):
     monkeypatch.setattr(backup.secrets, "get", lambda name: None)
     with pytest.raises(backup.BackupError, match="не задан"):
         backup.create(src, arc)
+
+
+# --- Снимок результатов парсеров (тест-характеристика) ----------------------------------------------------------
+# Снят на точке before. Рефакторинг парсеров не должен менять ни одного поля ParsedStatement.
+
+DEPOSIT_TEXT = (f"DEPOSIT\nstatement balance for the period from 01.11.26 to 30.11.26\nAccount number: {FAKE_IBAN}\n"
+                "Deposit balance 30.11.26: 1 105,00 ₸\nCurrency: KZT\nDeposit balance 01.11.26 2 000,00 ₸\n")
+DEPOSIT_ROWS = [["Date", "Amount", "Transaction", "Details", "Deposit balance"],
+                ["02.11.26", "-1 000,00 ₸", "Transfers", "Transfer on the card on kaspi.kz", "1 000,00 ₸"],
+                ["30.11.26", "+105,00 ₸", "Interest", "Kaspi Deposit Interest", "1 105,00 ₸"]]
+KASPI_FALLBACK_TEXT = (KASPI_TEXT + "Дата Сумма Операция Детали\n05.11.26 - 2 500,00 ₸ Покупка TEST SHOP\n"
+                       "03.11.26 - 5 000,00 ₸ Перевод на свой На Kaspi Депозит\nсчет\n- Сумма заблокирована.\n")
+HALYK_USD_ROWS = HALYK_ROWS + [
+    ["23.10.2026", "23.10.2026", "Автоконвертация", "103,19", "USD", "103,19", "0,00", "0,00", "KZ00000A0000000000002\n(USD)"],
+    ["23.10.2026", "24.10.2026", "Операция оплаты у\nкоммерсанта CSFLOAT", "-103,19", "USD", "0,00", "-103,19", "0,00", "400303******0000"],
+]
+PARSER_CASES = {   # имя случая → (банк, текст, строки таблиц)
+    "kaspi": ("kaspi", KASPI_TEXT, KASPI_ROWS),
+    "kaspi_text_fallback": ("kaspi", KASPI_FALLBACK_TEXT, []),
+    "kaspi_deposit": ("kaspi_deposit", DEPOSIT_TEXT, DEPOSIT_ROWS),
+    "halyk": ("halyk", HALYK_TEXT, HALYK_ROWS),
+    "halyk_usd": ("halyk", HALYK_TEXT, HALYK_USD_ROWS),
+    "freedom": ("freedom", FREEDOM_TEXT, FREEDOM_ROWS),
+}
+SNAPSHOT = Path(__file__).parent / "data" / "parsers_before.json"
+
+
+def parse_case(bank: str, text: str, rows: list) -> dict:
+    from dataclasses import asdict
+    from budget.parsers import kaspi_deposit
+    parsers = {"kaspi": kaspi.parse, "kaspi_deposit": kaspi_deposit.parse, "halyk": halyk.parse, "freedom": freedom.parse}
+    return json.loads(json.dumps(asdict(parsers[bank](text, rows)), default=str, ensure_ascii=False))
+
+
+@pytest.mark.parametrize("case", sorted(PARSER_CASES))
+def test_parsers_match_snapshot(case):
+    expected = json.loads(SNAPSHOT.read_text(encoding="utf-8"))[case]
+    assert parse_case(*PARSER_CASES[case]) == expected
