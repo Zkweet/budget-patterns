@@ -6,3 +6,5 @@ data/
 *.pdf
 *.db
 .claude/settings.local.json
+# учебная копия: резервные копии базы сюда не коммитим (backup.bat пушит в текущий репозиторий)
+backup/
