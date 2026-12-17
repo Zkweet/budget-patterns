@@ -1034,3 +1034,40 @@ def test_dedupe_keys_match_before(monkeypatch, tmp_path):
     assert keys == ["2d72578a97b5", "f5aad6e289bd", "c71436d42751", "8feac9068b7c",  # сняты в точке before
                     "79358afd02c8", "94226e0fc615", "45855d2fadcb"]
     c.close()
+
+
+def test_demo_database_is_synthetic_and_complete(tmp_path):
+    """Демо-база: полгода выписок сходятся с остатками, свои переводы найдены, часть мерчантов ждёт Claude,
+    история капитала по месяцам. При той же дате база одна и та же."""
+    from datetime import date
+    from budget import db, demo
+    today = date(2026, 12, 17)
+    dumps = []
+    for name in ("a.db", "b.db"):
+        with db.session(tmp_path / name) as conn:
+            demo.build(conn, today)
+            q = lambda sql: [tuple(r) for r in conn.execute(sql)]
+            dumps.append(q("SELECT date, amount, description, category FROM transactions ORDER BY id"))
+            statements = q("SELECT bank, period_from, period_to, check_status FROM statements")
+            assert len(statements) == 18 and {s[3] for s in statements} == {"ok"}
+            assert statements[-1][1:3] == ("2026-12-01", "2026-12-17")
+            assert q("SELECT COUNT(*) FROM transactions WHERE category = 'Свои счета'") == [(12,)]
+            assert {m for (m,) in q("SELECT DISTINCT merchant FROM transactions WHERE category IS NULL")} <= set(demo.UNKNOWN_SHOPS)
+            assert q("SELECT category_source FROM transactions WHERE merchant = 'KINOPARK' GROUP BY 1") == [("user",)]
+            assert [d for (d,) in q("SELECT DISTINCT date FROM networth_snapshots ORDER BY 1")] == [
+                "2026-07-31", "2026-08-31", "2026-09-30", "2026-10-31", "2026-11-30", "2026-12-17"]
+            assert all("DEMO" not in key for (key,) in q("SELECT ext_key FROM accounts"))  # номер счёта — только хешем
+    assert dumps[0] == dumps[1]
+
+
+def test_demo_script_never_overwrites_other_database(tmp_path, capsys):
+    from budget import db, demo
+    real = tmp_path / "budget.db"
+    with db.session(real) as conn:
+        conn.execute("INSERT INTO manual_assets(name, currency, amount) VALUES ('Наличные', 'KZT', 1)")
+    assert demo.main([str(real), "--force"]) == 1 and "не демо-база" in capsys.readouterr().out
+    assert real.exists()
+    path = tmp_path / "demo.db"
+    assert demo.main([str(path)]) == 0
+    assert demo.main([str(path)]) == 1          # уже есть — без --force не пересоздаёт
+    assert demo.main([str(path), "--force"]) == 0
