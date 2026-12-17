@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import json
+import threading
 from datetime import date
 from typing import Callable
 
@@ -38,11 +39,40 @@ class AIRefusal(RuntimeError):
     pass
 
 
+class ClaudeClient:
+    """Singleton: один клиент Anthropic на процесс (у клиента свой пул соединений, создавать его на каждый
+    вопрос незачем). Ключ могут поменять в Настройках — тогда клиент пересоздаётся с новым ключом."""
+    _instance: ClaudeClient | None = None
+    _lock = threading.Lock()
+
+    @classmethod
+    def instance(cls) -> ClaudeClient:
+        with cls._lock:
+            if cls._instance is None:
+                cls._instance = cls()
+            return cls._instance
+
+    @classmethod
+    def reset(cls) -> None:
+        """Только для тестов."""
+        cls._instance = None
+
+    def __init__(self) -> None:
+        self._client: anthropic.Anthropic | None = None
+        self._key: str | None = None
+
+    def client(self) -> anthropic.Anthropic:
+        key = secrets.KeyStore.instance().get("anthropic_api_key")
+        if not key:
+            raise AIUnavailable("Нет ключа Anthropic — добавь его на странице «Настройки».")
+        with self._lock:
+            if self._client is None or key != self._key:
+                self._client, self._key = anthropic.Anthropic(api_key=key), key
+            return self._client
+
+
 def get_client() -> anthropic.Anthropic:
-    key = secrets.get("anthropic_api_key")
-    if not key:
-        raise AIUnavailable("Нет ключа Anthropic — добавь его на странице «Настройки».")
-    return anthropic.Anthropic(api_key=key)
+    return ClaudeClient.instance().client()
 
 
 # --- Категоризация ---------------------------------------------------------------

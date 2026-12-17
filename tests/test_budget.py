@@ -943,3 +943,14 @@ def test_new_anthropic_key_is_used_without_restart(memory_keyring):
     secrets.delete("anthropic_api_key")
     with pytest.raises(ai.AIUnavailable):
         ai.get_client()
+
+
+def test_singletons_share_one_object(memory_keyring):
+    """Singleton: везде один и тот же объект; клиент Claude не пересоздаётся, пока ключ тот же."""
+    from budget import ai, secrets
+    assert secrets.KeyStore.instance() is secrets.KeyStore.instance()
+    secrets.set("anthropic_api_key", "test-key")
+    assert ai.get_client() is ai.get_client()
+    # Цена Singleton для тестов: состояние живёт между тестами, его приходится сбрасывать руками
+    ai.ClaudeClient.reset()
+    secrets.KeyStore.reset()
