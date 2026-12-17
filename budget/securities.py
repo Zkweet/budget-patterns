@@ -147,6 +147,27 @@ class SecuritiesImportResult:
     error: str = ""
 
 
+def update_positions(conn: sqlite3.Connection, holdings: list, res: SecuritiesImportResult) -> None:
+    """Свежая выписка — полный список бумаг: новые добавляются, изменённые обновляются, пропавшие удаляются."""
+    positions = StockPositionRepository(conn)
+    for h in holdings:
+        info = resolve_isin(conn, h.isin, h.name)
+        if info["ticker"] == h.isin and info["market"] == "US":
+            res.unresolved.append(h.name)
+        existing = positions.by_isin(h.isin)
+        if not existing:
+            positions.add(info["ticker"], info["name"], info["market"], info["currency"], h.quantity, h.isin)
+            res.added.append(f"{info['ticker']} × {h.quantity:g}")
+        elif existing["quantity"] != h.quantity:
+            positions.set_quantity(existing["id"], h.quantity)
+            res.updated.append(f"{info['ticker']}: {existing['quantity']:g} → {h.quantity:g}")
+    in_statement = {h.isin for h in holdings}
+    for r in positions.with_isin():
+        if r["isin"] not in in_statement:  # бумаги нет в свежей выписке — значит, продана
+            positions.delete(r["id"])
+            res.removed.append(r["ticker"])
+
+
 def import_html(conn: sqlite3.Connection, data: bytes) -> SecuritiesImportResult:
     statements, positions = StatementRepository(conn), StockPositionRepository(conn)
     res = SecuritiesImportResult()
@@ -165,26 +186,7 @@ def import_html(conn: sqlite3.Connection, data: bytes) -> SecuritiesImportResult
         res.status = "older"  # позиции из старой выписки не перезаписывают более свежие
         return res
 
-    seen = set()
-    for h in st.holdings:
-        info = resolve_isin(conn, h.isin, h.name)
-        seen.add(h.isin)
-        if info["ticker"] == h.isin and info["market"] == "US":
-            res.unresolved.append(h.name)
-        existing = positions.by_isin(h.isin)
-        if existing:
-            if existing["quantity"] != h.quantity:
-                positions.set_quantity(existing["id"], h.quantity)
-                res.updated.append(f"{info['ticker']}: {existing['quantity']:g} → {h.quantity:g}")
-        else:
-            positions.add(info["ticker"], info["name"], info["market"], info["currency"], h.quantity, h.isin)
-            res.added.append(f"{info['ticker']} × {h.quantity:g}")
-
-    for r in positions.with_isin():
-        if r["isin"] not in seen:  # бумаги нет в свежей выписке — значит, продана
-            positions.delete(r["id"])
-            res.removed.append(r["ticker"])
-
+    update_positions(conn, st.holdings, res)
     res.need_price = positions.kz_without_price()
     statements.add(fh, "halyk_invest", res.as_of, res.as_of, "n/a", f"позиций: {len(st.holdings)}",
                    tx_new=len(st.holdings))
