@@ -15,6 +15,7 @@ git tag step-5-singleton d2191f1
 git tag step-5-di b30ed71
 git tag step-6-simplify d7bc6c5
 git tag step-7-observer cc941d7
+git tag step-8-ai-providers 89c8ff0
 git push origin --tags
 ```
 
