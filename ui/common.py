@@ -12,6 +12,7 @@ import plotly.graph_objects as go
 import streamlit as st
 
 from budget import db, sync
+from budget.services import Services, production
 
 # Категориальная палитра в фиксированном порядке; у тёмной темы свои шаги тех же оттенков.
 # Слоты 1–4 — классы активов (банки, акции, крипта, скины) и типы операций (доходы, расходы, вложения).
@@ -429,9 +430,16 @@ def apply_style() -> None:
         st.logo(str(_LOGO), size="large")
 
 
+@st.cache_resource
+def services() -> Services:
+    """Композиционный корень интерфейса. Страницы Streamlit — отдельные скрипты (и в тестах открываются
+    по одной), поэтому настоящие зависимости собираются здесь один раз и берутся отсюда."""
+    return production()
+
+
 def conn():
     """Новое соединение на каждый прогон страницы — SQLite это дёшево и безопасно для потоков Streamlit."""
-    return db.connect()
+    return services().connect()
 
 
 def mode() -> str:
@@ -681,7 +689,8 @@ _FLASH_KEY = "sync_flash"
 def run_sync(c, only: list[str] | None = None, label: str = "Обновляю данные") -> None:
     """Синхронизация с живым списком шагов. Итог показывается после перезапуска страницы (show_sync_flash):
     так цифры на странице сразу новые, а сообщения не сдвигают вёрстку."""
-    names = [step.name for step in sync.STEPS if not only or step.name in only]
+    steps = services().sync_steps()
+    names = [step.name for step in steps if not only or step.name in only]
     with st.status(f"{label}…", expanded=True) as status:
         slots = {n: st.empty() for n in names}
         for n in names:
@@ -698,7 +707,7 @@ def run_sync(c, only: list[str] | None = None, label: str = "Обновляю д
         def on_progress(p: float, item: str) -> None:  # запасной путь скинов: цена по каждому названию
             slots["Скины CS2"].markdown(f":material/progress_activity: **Скины CS2** · {p:.0%} · {item}")
 
-        results = sync.run_all(c, only=only, on_step=on_step, on_progress=on_progress)
+        results = sync.run_all(c, steps, only=only, on_step=on_step, on_progress=on_progress)
         failed = sum(not ok for _, ok, _ in results)
         status.update(label="Готово" if not failed else f"Готово, с ошибками: {failed}",
                       state="error" if failed else "complete")

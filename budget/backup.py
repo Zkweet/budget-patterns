@@ -21,9 +21,11 @@ import tempfile
 from datetime import datetime
 from pathlib import Path
 
-from budget import db, secrets
+from budget import db
+from budget.secrets import KeyringStore
 
 PASSWORD_KEY = "backup_password"
+keys = KeyringStore()  # отдельный скрипт: здесь же его корень, тесты подставляют MemoryKeyStore
 ARCHIVE = db.ROOT / "backup" / "budget.db.7z"
 INNER_NAME = "budget.db"
 MIN_PASSWORD = 12
@@ -45,7 +47,7 @@ def find_7z() -> str:
 
 
 def _password(password: str | None) -> str:
-    pwd = password or secrets.get(PASSWORD_KEY)
+    pwd = password or keys.get(PASSWORD_KEY)
     if not pwd:
         raise BackupError("Пароль копии не задан: python -m budget.backup set-password")
     if '"' in pwd:  # 7z разбирает свою командную строку сам и не понимает экранированных кавычек
@@ -133,7 +135,7 @@ def set_password() -> None:
         raise BackupError('В пароле не должно быть символа ".')
     if getpass.getpass("Ещё раз: ") != pwd:
         raise BackupError("Пароли не совпали.")
-    secrets.set(PASSWORD_KEY, pwd)
+    keys.set(PASSWORD_KEY, pwd)
     print("Пароль сохранён в Диспетчере учётных данных Windows.")
     print("Запишите его ещё и в менеджер паролей: без него архив не открыть на другом компьютере.")
 

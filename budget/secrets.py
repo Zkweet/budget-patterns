@@ -1,11 +1,12 @@
 """Ключи API хранятся в Диспетчере учётных данных Windows (через keyring), не в файлах.
 
-Вариант Singleton: хранилище ключей — единственный объект KeyStore на всё приложение,
-его достают через KeyStore.instance(). Функции модуля — короткий доступ к нему.
+Хранилище ключей передаётся тем, кому оно нужно (внедрение зависимостей): источникам синхронизации,
+клиенту Claude, страницам. Настоящее хранилище — KeyringStore, в тестах — MemoryKeyStore.
+Кто какое хранилище получит, решается в одном месте: budget/services.py.
 """
 from __future__ import annotations
 
-import threading
+from abc import ABC, abstractmethod
 
 import keyring
 from keyring.errors import PasswordDeleteError
@@ -20,56 +21,53 @@ KEYS = {
 }
 
 
-class KeyStore:
-    """Singleton: один экземпляр на процесс. Страницы Streamlit работают в разных потоках — отсюда блокировка."""
-    _instance: KeyStore | None = None
-    _lock = threading.Lock()
+class KeyStore(ABC):
+    @abstractmethod
+    def get(self, name: str) -> str | None: ...
 
-    @classmethod
-    def instance(cls) -> KeyStore:
-        with cls._lock:
-            if cls._instance is None:
-                cls._instance = cls()
-            return cls._instance
+    @abstractmethod
+    def set(self, name: str, value: str) -> None: ...  # noqa: A003 - короткое имя удобнее в вызовах
 
-    @classmethod
-    def reset(cls) -> None:
-        """Только для тестов: следующий instance() создаст новый объект."""
-        cls._instance = None
-
-    def __init__(self, service: str = SERVICE) -> None:
-        self.service = service
-
-    def get(self, name: str) -> str | None:
-        try:
-            return keyring.get_password(self.service, name) or None
-        except Exception:
-            return None
-
-    def set(self, name: str, value: str) -> None:  # noqa: A003 - короткое имя удобнее в вызовах
-        keyring.set_password(self.service, name, value.strip())
-
-    def delete(self, name: str) -> None:
-        try:
-            keyring.delete_password(self.service, name)
-        except PasswordDeleteError:
-            pass
+    @abstractmethod
+    def delete(self, name: str) -> None: ...
 
     def is_set(self, name: str) -> bool:
         return bool(self.get(name))
 
 
-def get(name: str) -> str | None:
-    return KeyStore.instance().get(name)
+class KeyringStore(KeyStore):
+    """Диспетчер учётных данных Windows (на других системах — их хранилище ключей)."""
+
+    def __init__(self, service: str = SERVICE) -> None:
+        self.service = service
+
+    def get(self, name):
+        try:
+            return keyring.get_password(self.service, name) or None
+        except Exception:
+            return None
+
+    def set(self, name, value):
+        keyring.set_password(self.service, name, value.strip())
+
+    def delete(self, name):
+        try:
+            keyring.delete_password(self.service, name)
+        except PasswordDeleteError:
+            pass
 
 
-def set(name: str, value: str) -> None:  # noqa: A001
-    KeyStore.instance().set(name, value)
+class MemoryKeyStore(KeyStore):
+    """Ключи в памяти: для тестов и проверки страниц без настоящих ключей."""
 
+    def __init__(self, keys: dict[str, str] | None = None) -> None:
+        self.keys = dict(keys or {})
 
-def delete(name: str) -> None:
-    KeyStore.instance().delete(name)
+    def get(self, name):
+        return self.keys.get(name) or None
 
+    def set(self, name, value):
+        self.keys[name] = value.strip()
 
-def is_set(name: str) -> bool:
-    return KeyStore.instance().is_set(name)
+    def delete(self, name):
+        self.keys.pop(name, None)

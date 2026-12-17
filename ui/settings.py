@@ -5,7 +5,7 @@ from budget import ai, secrets
 from budget.connectors import csfloat
 from budget.connectors.binance import DEFAULT_BASE, Binance
 from budget.db import DB_PATH, get_setting, set_setting
-from ui.common import conn
+from ui.common import conn, services
 
 c = conn()
 st.title("Настройки")
@@ -28,16 +28,17 @@ HELP = {
     "csfloat_api_key": "csfloat.com → профиль → вкладка Developers → New key.",
 }
 
+keys = services().keys
 for name, label in secrets.KEYS.items():
     with st.container(border=True):
         a, b, d = st.columns([3, 1, 1], vertical_alignment="bottom")
-        state = ":green[:material/check_circle: сохранён]" if secrets.is_set(name) else ":gray[не задан]"
+        state = ":green[:material/check_circle: сохранён]" if keys.is_set(name) else ":gray[не задан]"
         value = a.text_input(f"{label} · {state}", type="password", key=f"in_{name}", help=HELP.get(name))
         if b.button("Сохранить", key=f"save_{name}", width="stretch", disabled=not value):
-            secrets.set(name, value)
+            keys.set(name, value)
             st.rerun()
-        if d.button("Удалить", key=f"del_{name}", width="stretch", disabled=not secrets.is_set(name)):
-            secrets.delete(name)
+        if d.button("Удалить", key=f"del_{name}", width="stretch", disabled=not keys.is_set(name)):
+            keys.delete(name)
             st.rerun()
 
 # --- Источники ----------------------------------------------------------------
@@ -65,14 +66,14 @@ st.subheader("Проверить подключения")
 p1, p2, p3 = st.columns(3)
 if p1.button("Anthropic", width="stretch"):
     try:
-        model = ai.get_client().models.retrieve(ai.MODEL)  # бесплатный запрос: только проверяет ключ
+        model = services().claude().models.retrieve(ai.MODEL)  # бесплатный запрос: только проверяет ключ
         st.success(f"Ключ работает, модель {model.display_name} доступна")
     except ai.AIUnavailable as e:
         st.warning(str(e))
     except anthropic.APIError as e:
         st.error(f"Ошибка: {e}")
 if p2.button("Binance", width="stretch"):
-    k, s = secrets.get("binance_api_key"), secrets.get("binance_api_secret")
+    k, s = keys.get("binance_api_key"), keys.get("binance_api_secret")
     if not (k and s):
         st.warning("Нужны и ключ, и секрет Binance")
     else:
@@ -84,7 +85,7 @@ if p2.button("Binance", width="stretch"):
         except Exception as e:
             st.error(f"Ошибка: {e}")
 if p3.button("CSFloat", width="stretch"):
-    k = secrets.get("csfloat_api_key")
+    k = keys.get("csfloat_api_key")
     if not k:
         st.warning("Нет ключа CSFloat")
     else:

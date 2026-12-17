@@ -10,12 +10,13 @@ from __future__ import annotations
 import sqlite3
 from abc import ABC, abstractmethod
 
-from . import analytics, secrets
+from . import analytics
 from .connectors import fx_nbk, quotes
 from .connectors.binance import DEFAULT_BASE, Binance
 from .db import get_setting
 from .holdings import Holding, kzt, save_holdings, total_kzt
 from .repositories import StockPositionRepository
+from .secrets import KeyStore
 from .skin_pricing import CSFloatInventoryValuation, Progress, SkinValuation, SteamListingsValuation, ValuationUnavailable
 
 DUST_KZT = 1   # крипту дешевле 1 ₸ не храним
@@ -65,8 +66,11 @@ class BinanceSource(AssetSource):
     name = "Binance"
     asset_class = "crypto"
 
+    def __init__(self, keys: KeyStore) -> None:
+        self.keys = keys
+
     def fetch(self, conn, progress):
-        key, secret = secrets.get("binance_api_key"), secrets.get("binance_api_secret")
+        key, secret = self.keys.get("binance_api_key"), self.keys.get("binance_api_secret")
         if not key or not secret:
             raise Skipped("пропущено: нет ключа Binance")
         api = Binance(key, secret, get_setting(conn, "binance_base_url", DEFAULT_BASE))
@@ -90,12 +94,13 @@ class SkinsSource(AssetSource):
     name = "Скины CS2"
     asset_class = "skins"
 
-    def __init__(self, primary: SkinValuation | None = None, fallback: SkinValuation | None = None):
+    def __init__(self, keys: KeyStore, primary: SkinValuation | None = None, fallback: SkinValuation | None = None):
+        self.keys = keys
         self.primary = primary or CSFloatInventoryValuation()
         self.fallback = fallback or SteamListingsValuation()
 
     def fetch(self, conn, progress):
-        api_key = secrets.get("csfloat_api_key")
+        api_key = self.keys.get("csfloat_api_key")
         if not api_key:
             raise Skipped("пропущено: нет ключа CSFloat")
         usd = fx_nbk.rate(conn, "USD") or fx_nbk.update(conn)["USD"]
@@ -127,3 +132,8 @@ class StocksSource(AssetSource):
         missing = [t for t in us if t not in prices]
         message = f"позиций: {len(holdings)}, всего {kzt(total_kzt(holdings))}"
         return holdings, message + (f"; нет котировки: {', '.join(missing)}" if missing else "")
+
+
+def default_steps(keys: KeyStore) -> list[SyncStep]:
+    """Шаги синхронизации по порядку: сначала курсы (по ним считаются остальные)."""
+    return [FxRatesStep(), BinanceSource(keys), SkinsSource(keys), StocksSource()]

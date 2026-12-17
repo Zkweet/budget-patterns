@@ -11,19 +11,19 @@
 from __future__ import annotations
 
 import json
-import threading
 from datetime import date
 from typing import Callable
 
 import anthropic
 from pydantic import BaseModel
 
-from . import analytics, secrets
+from . import analytics
 from .categorize import (
     EXPENSE_CATEGORIES, INCOME_CATEGORIES, INVEST_CATEGORIES, apply_rule_to_merchant,
 )
 from .db import session
 from .repositories import TransactionRepository
+from .secrets import KeyStore
 
 MODEL = "claude-opus-5-5"
 # Если классификаторы безопасности по ошибке отклонят запрос, API сам повторит его на запасной модели.
@@ -39,40 +39,11 @@ class AIRefusal(RuntimeError):
     pass
 
 
-class ClaudeClient:
-    """Singleton: один клиент Anthropic на процесс (у клиента свой пул соединений, создавать его на каждый
-    вопрос незачем). Ключ могут поменять в Настройках — тогда клиент пересоздаётся с новым ключом."""
-    _instance: ClaudeClient | None = None
-    _lock = threading.Lock()
-
-    @classmethod
-    def instance(cls) -> ClaudeClient:
-        with cls._lock:
-            if cls._instance is None:
-                cls._instance = cls()
-            return cls._instance
-
-    @classmethod
-    def reset(cls) -> None:
-        """Только для тестов."""
-        cls._instance = None
-
-    def __init__(self) -> None:
-        self._client: anthropic.Anthropic | None = None
-        self._key: str | None = None
-
-    def client(self) -> anthropic.Anthropic:
-        key = secrets.KeyStore.instance().get("anthropic_api_key")
-        if not key:
-            raise AIUnavailable("Нет ключа Anthropic — добавь его на странице «Настройки».")
-        with self._lock:
-            if self._client is None or key != self._key:
-                self._client, self._key = anthropic.Anthropic(api_key=key), key
-            return self._client
-
-
-def get_client() -> anthropic.Anthropic:
-    return ClaudeClient.instance().client()
+def get_client(keys: KeyStore) -> anthropic.Anthropic:
+    key = keys.get("anthropic_api_key")
+    if not key:
+        raise AIUnavailable("Нет ключа Anthropic — добавь его на странице «Настройки».")
+    return anthropic.Anthropic(api_key=key)
 
 
 # --- Категоризация ---------------------------------------------------------------
@@ -87,7 +58,7 @@ class CategorizationResult(BaseModel):
     items: list[MerchantCategory]
 
 
-def categorize_with_claude(conn, limit: int = 150) -> int:
+def categorize_with_claude(conn, client: anthropic.Anthropic, limit: int = 150) -> int:
     """Разметить мерчантов без категории. Каждый мерчант размечается один раз — дальше работает правило."""
     rows = TransactionRepository(conn).merchants_for_ai(limit)  # без входящих переводов от людей
     if not rows:
@@ -109,7 +80,6 @@ Wolt, Glovo — доставка еды; Onay — транспорт; «Попо
 
 Мерчанты:
 {lines}"""
-    client = get_client()
     resp = client.beta.messages.parse(
         model=MODEL,
         max_tokens=16000,
@@ -353,14 +323,14 @@ def _request(client: anthropic.Anthropic, history: list, system: str, on_text: C
         return stream.get_final_message()
 
 
-def run_turn(history: list, system: str, on_tool: Callable[[str, dict], None] | None = None,
+def run_turn(history: list, system: str, client: anthropic.Anthropic,
+             on_tool: Callable[[str, dict], None] | None = None,
              max_rounds: int = 12, on_text: Callable[[str | None], None] | None = None) -> str:
     """Один ход беседы. history дописывается на месте (append-only). Возвращает текст ответа.
 
     on_text включает стриминг: on_text(кусок) — очередная часть текста, on_text(None) — начался новый запрос
     к модели, и показанный черновик надо убрать (реплика перед вызовом инструментов в ответ не входит).
     """
-    client = get_client()
     start_len = len(history) - 1  # длина до последнего сообщения пользователя
     for _ in range(max_rounds):
         if on_text:

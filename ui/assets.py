@@ -4,11 +4,11 @@ import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
 
-from budget import analytics, secrets
+from budget import analytics
 from budget.db import get_setting
 from budget.repositories import ManualAssetRepository, StockPositionRepository
 from ui.common import (
-    BAD, CLASS_ORDER, GOOD, class_color, conn, fmt_kzt, fmt_money, fmt_short, hbar_layout, run_sync, show,
+    BAD, CLASS_ORDER, GOOD, class_color, conn, fmt_kzt, fmt_money, fmt_short, hbar_layout, run_sync, services, show,
     show_sync_flash, top_n,
 )
 
@@ -177,7 +177,7 @@ if section == "Акции":
 # --- Крипта -------------------------------------------------------------------
 if section == "Крипта":
     with body:
-        if not secrets.is_set("binance_api_key"):
+        if not services().keys.is_set("binance_api_key"):
             st.info("Добавь API-ключ Binance (только чтение) в Настройках.")
         elif st.button("Обновить Binance", icon=":material/sync:"):
             run_sync(c, only=["Курсы Нацбанка", "Binance"], label="Запрашиваю балансы Binance")
@@ -216,7 +216,7 @@ if section == "Крипта":
 # --- Скины --------------------------------------------------------------------
 if section == "Скины CS2":
     with body:
-        if not secrets.is_set("csfloat_api_key"):
+        if not services().keys.is_set("csfloat_api_key"):
             st.info("Добавь ключ CSFloat в Настройках.")
         elif st.button("Обновить скины", icon=":material/sync:"):
             run_sync(c, only=["Курсы Нацбанка", "Скины CS2"], label="Запрашиваю инвентарь у CSFloat")

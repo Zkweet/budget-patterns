@@ -10,6 +10,9 @@ from budget.categorize import classify, normalize_merchant
 from budget.importer import scrub
 from budget.money import parse_amount_en, parse_amount_ru, parse_date
 from budget.parsers import detect, reconcile
+from budget.secrets import MemoryKeyStore
+from budget.services import Services
+from budget.sources import default_steps
 from budget.parsers.freedom import FreedomParser
 from budget.parsers.halyk import HalykParser
 from budget.parsers.kaspi import KaspiParser
@@ -390,10 +393,10 @@ def test_sync_reports_steps(conn, monkeypatch):
         progress(0.5, "AK-47")
         return "ок"
 
-    monkeypatch.setattr(sync, "STEPS", [Step("Курсы", lambda p: "USD 500"), Step("Binance", boom),
-                                        Step("Скины CS2", skins), Step("Акции", lambda p: "ок")])
+    steps = [Step("Курсы", lambda p: "USD 500"), Step("Binance", boom), Step("Скины CS2", skins),
+             Step("Акции", lambda p: "ок")]
     events, progress = [], []
-    results = sync.run_all(conn, only=["Курсы", "Binance", "Скины CS2"],
+    results = sync.run_all(conn, steps, only=["Курсы", "Binance", "Скины CS2"],
                            on_step=lambda *a: events.append(a), on_progress=lambda *a: progress.append(a))
     failed = ("Binance", False, "RuntimeError: нет связи")
     assert results == [("Курсы", True, "USD 500"), failed, ("Скины CS2", True, "ок")]
@@ -401,7 +404,7 @@ def test_sync_reports_steps(conn, monkeypatch):
                       ("Скины CS2", None, ""), ("Скины CS2", True, "ок")]
     assert progress == [(0.5, "AK-47")]
     assert conn.execute("SELECT COUNT(*) n FROM sync_log").fetchone()["n"] == 3
-    assert [r[0] for r in sync.run_all(conn)] == ["Курсы", "Binance", "Скины CS2", "Акции"]  # без колбэков — как раньше
+    assert [r[0] for r in sync.run_all(conn, steps)] == ["Курсы", "Binance", "Скины CS2", "Акции"]  # без колбэков — как раньше
 
 
 def test_ai_streaming_turn(conn, monkeypatch):
@@ -442,11 +445,11 @@ def test_ai_streaming_turn(conn, monkeypatch):
         def create(self, **params):
             raise AssertionError("с on_text запрос должен стримиться")
 
-    monkeypatch.setattr(ai, "get_client", lambda: NS(beta=NS(messages=Messages())))
+    client = NS(beta=NS(messages=Messages()))
     old = [{"role": "user", "content": "старый вопрос"}, {"role": "assistant", "content": "старый ответ"}]
     history = [*old, {"role": "user", "content": "Сколько у меня денег?"}]
     seen, tools = [], []
-    answer = ai.run_turn(history, "system", on_tool=lambda name, args: tools.append(name), on_text=seen.append)
+    answer = ai.run_turn(history, "system", client, on_tool=lambda name, args: tools.append(name), on_text=seen.append)
     assert answer == "Капитал 1 000 ₸"
     # None — начало запроса к модели: черновик «Сейчас посмотрю.» в ответ не входит
     assert seen == [None, "Сейчас ", "посмотрю.", None, "Капитал ", "1 000 ₸"]
@@ -461,10 +464,10 @@ def test_ai_streaming_turn(conn, monkeypatch):
             return Stream([], NS(stop_reason="max_tokens", content=[
                 NS(type="tool_use", id="t9", name="get_net_worth", input={})]))
 
-    monkeypatch.setattr(ai, "get_client", lambda: NS(beta=NS(messages=Cut())))
+    client = NS(beta=NS(messages=Cut()))
     history = [*old, {"role": "user", "content": "вопрос"}]
     with pytest.raises(ai.AIUnavailable):
-        ai.run_turn(history, "system", on_tool=lambda name, args: tools.append(name), on_text=seen.append)
+        ai.run_turn(history, "system", client, on_tool=lambda name, args: tools.append(name), on_text=seen.append)
     assert history == old and tools == ["get_net_worth"]
 
     # без on_text — обычный запрос, как раньше
@@ -472,8 +475,8 @@ def test_ai_streaming_turn(conn, monkeypatch):
         def create(self, **params):
             return NS(stop_reason="end_turn", content=[NS(type="text", text="ок")])
 
-    monkeypatch.setattr(ai, "get_client", lambda: NS(beta=NS(messages=Plain())))
-    assert ai.run_turn([{"role": "user", "content": "вопрос"}], "system") == "ок"
+    client = NS(beta=NS(messages=Plain()))
+    assert ai.run_turn([{"role": "user", "content": "вопрос"}], "system", client) == "ок"
 
 
 def test_ai_chat_survives_restart(conn, monkeypatch):
@@ -498,12 +501,12 @@ def test_ai_chat_survives_restart(conn, monkeypatch):
                     think, BetaToolUseBlock(type="tool_use", id="t1", name="get_net_worth", input={})])
             return NS(stop_reason="end_turn", content=[think, BetaTextBlock(type="text", text=f"Ответ {len(sent)}")])
 
-    monkeypatch.setattr(ai, "get_client", lambda: NS(beta=NS(messages=Messages())))
+    client = NS(beta=NS(messages=Messages()))
     day1, day2 = date(2026, 11, 19), date(2026, 11, 20)
     system = ai.build_system(day1)
     history = [ai.user_message("Сколько у меня денег?", day1, day1)]
     assert history == [{"role": "user", "content": "Сколько у меня денег?"}]   # в тот же день — без пометки
-    assert ai.run_turn(history, system) == "Ответ 2"
+    assert ai.run_turn(history, system, client) == "Ответ 2"
     # ответы модели лежат в истории обычными словарями, подпись размышлений не тронута
     assert history[1]["content"] == [{"type": "thinking", "thinking": "", "signature": "sig1"},
                                       {"type": "tool_use", "id": "t1", "name": "get_net_worth", "input": {}}]
@@ -520,7 +523,7 @@ def test_ai_chat_survives_restart(conn, monkeypatch):
     restored.append(ai.user_message("А сегодня?", day2, chat["day"]))
     note, question = restored[-1]["content"]   # дата сменилась: перед вопросом — пометка приложения
     assert "20.11.2026" in note["text"] and question == {"type": "text", "text": "А сегодня?"}
-    assert ai.run_turn(restored, chat["system"]) == "Ответ 3"
+    assert ai.run_turn(restored, chat["system"], client) == "Ответ 3"
     first, third = json.loads(sent[0]), json.loads(sent[2])
     assert third["system"] == first["system"] == system
     assert json.dumps(third["messages"][:4], ensure_ascii=False) == before and len(third["messages"]) == 5
@@ -608,7 +611,7 @@ def test_backup_roundtrip(tmp_path, monkeypatch):
     c = sqlite3.connect(target)
     assert c.execute("SELECT value FROM settings WHERE key='steam_id'").fetchone()[0] == "секрет-123"
     c.close()
-    monkeypatch.setattr(backup.secrets, "get", lambda name: None)
+    monkeypatch.setattr(backup, "keys", MemoryKeyStore())
     with pytest.raises(backup.BackupError, match="не задан"):
         backup.create(src, arc)
 
@@ -685,10 +688,7 @@ def offline_sources(conn, monkeypatch):
     """Ключи «есть», курс доллара 500 ₸, все сетевые вызовы подменены."""
     import time as time_module
 
-    from budget import secrets
     from budget.connectors import binance, csfloat, quotes, steam
-    keys = {"binance_api_key": "k", "binance_api_secret": "s", "csfloat_api_key": "c"}
-    monkeypatch.setattr(secrets, "get", lambda name: keys.get(name))
     monkeypatch.setattr(time_module, "sleep", lambda s: None)
     conn.execute("INSERT INTO fx_rates(date, currency, rate_kzt) VALUES (?, 'USD', 500)", (date.today().isoformat(),))
     monkeypatch.setattr(binance.Binance, "balances",
@@ -715,6 +715,14 @@ def offline_sources(conn, monkeypatch):
     return conn
 
 
+OFFLINE_KEYS = {"binance_api_key": "k", "binance_api_secret": "s", "csfloat_api_key": "c"}
+
+
+def offline_steps():
+    """Настоящие шаги синхронизации с ключами в памяти: keyring не трогается."""
+    return default_steps(MemoryKeyStore(OFFLINE_KEYS))
+
+
 def holdings(conn, asset_class):
     rows = conn.execute("SELECT asset, quantity, price, price_ccy, value_kzt, extra FROM holdings "
                         "WHERE asset_class = ? ORDER BY asset", (asset_class,))
@@ -725,7 +733,7 @@ def holdings(conn, asset_class):
 def test_sync_sources_offline(offline_sources):
     from budget import sync
     conn = offline_sources
-    results = dict((name, (ok, msg)) for name, ok, msg in sync.run_all(conn, only=["Binance", "Скины CS2", "Акции"]))
+    results = dict((name, (ok, msg)) for name, ok, msg in sync.run_all(conn, offline_steps(), only=["Binance", "Скины CS2", "Акции"]))
     assert results["Binance"] == (True, "активов: 2, всего 1 505 000 ₸ (не удалось: Funding: тест)")
     assert holdings(conn, "crypto") == [
         ("BTC", 0.03, 100000.0, "USD", 1500000.0, {"wallets": {"Spot": 0.01, "Earn": 0.02}}),
@@ -752,12 +760,12 @@ def test_sync_skins_fallback_to_steam(offline_sources, monkeypatch):
         raise csfloat.CSFloatError("CSFloat отклонил ключ (HTTP 403)")
 
     monkeypatch.setattr(csfloat, "my_inventory", refused)
-    (name, ok, msg), = sync.run_all(conn, only=["Скины CS2"])
+    (name, ok, msg), = sync.run_all(conn, offline_steps(), only=["Скины CS2"])
     assert not ok and "SteamID для запасного пути не указан" in msg and "HTTP 403" in msg
 
     set_setting(conn, "steam_id", "76561190000000000")
     progress = []
-    (name, ok, msg), = sync.run_all(conn, only=["Скины CS2"], on_progress=lambda p, item: progress.append((p, item)))
+    (name, ok, msg), = sync.run_all(conn, offline_steps(), only=["Скины CS2"], on_progress=lambda p, item: progress.append((p, item)))
     assert ok and msg == ("Steam + CSFloat (запасной путь: CSFloat отклонил ключ (HTTP 403)): с ценой 1, "
                           "без цены 2, всего 600 ₸")
     assert progress == [(0.0, "Case A"), (1 / 3, "Medal C"), (2 / 3, "Skin B")]
@@ -767,20 +775,18 @@ def test_sync_skins_fallback_to_steam(offline_sources, monkeypatch):
     assert [tuple(r) for r in cached] == [("Case A", 0.4), ("Medal C", None), ("Skin B", None)]
 
 
-def test_sync_skips_sources_without_keys(conn, monkeypatch):
-    from budget import secrets, sync
-    monkeypatch.setattr(secrets, "get", lambda name: None)
-    results = sync.run_all(conn, only=["Binance", "Скины CS2"])
+def test_sync_skips_sources_without_keys(conn):
+    from budget import sync
+    results = sync.run_all(conn, default_steps(MemoryKeyStore()), only=["Binance", "Скины CS2"])
     assert results == [("Binance", True, "пропущено: нет ключа Binance"), ("Скины CS2", True, "пропущено: нет ключа CSFloat")]
 
 
 def test_skins_source_uses_injected_strategies(conn, monkeypatch):
     """Strategy: SkinsSource не знает, как оценивать скины, — стратегии можно подменить без правки источника."""
-    from budget import secrets
     from budget.holdings import Holding
     from budget.skin_pricing import SkinValuation, ValuationUnavailable
     from budget.sources import SkinsSource
-    monkeypatch.setattr(secrets, "get", lambda name: "key")
+    keys = MemoryKeyStore({"csfloat_api_key": "key"})
     conn.execute("INSERT INTO fx_rates(date, currency, rate_kzt) VALUES (?, 'USD', 500)", (date.today().isoformat(),))
 
     class Broken(SkinValuation):
@@ -795,11 +801,11 @@ def test_skins_source_uses_injected_strategies(conn, monkeypatch):
         def value(self, conn, api_key, usd, progress):
             return [Holding("Case", 2, 1.0, "USD", 2 * usd)], "1 позиция"
 
-    assert SkinsSource(Fixed(), Broken()).run(conn) == "Запасная: 1 позиция"
-    assert SkinsSource(Broken(), Fixed()).run(conn) == "Запасная (запасной путь: нет доступа): 1 позиция"
+    assert SkinsSource(keys, Fixed(), Broken()).run(conn) == "Запасная: 1 позиция"
+    assert SkinsSource(keys, Broken(), Fixed()).run(conn) == "Запасная (запасной путь: нет доступа): 1 позиция"
     assert holdings(conn, "skins") == [("Case", 2.0, 1.0, "USD", 1000.0, {})]
     with pytest.raises(RuntimeError, match="Основная не отдал инвентарь \\(нет доступа\\), а нет доступа"):
-        SkinsSource(Broken(), Broken()).run(conn)
+        SkinsSource(keys, Broken(), Broken()).run(conn)
 
 
 # --- Категоризация: результат classify() для каждой ветки (снято на точке before) -----------------------------
@@ -931,26 +937,31 @@ def memory_keyring():
     Memory.store.clear()
 
 
-def test_new_anthropic_key_is_used_without_restart(memory_keyring):
+def test_new_anthropic_key_is_used_without_restart(tmp_path):
     """Ключ, сохранённый в Настройках, работает сразу; без ключа AI недоступен с понятным сообщением."""
-    from budget import ai, secrets
+    from budget import ai
+    services = Services(keys=MemoryKeyStore(), db_path=tmp_path / "t.db")
     with pytest.raises(ai.AIUnavailable):
-        ai.get_client()
-    secrets.set("anthropic_api_key", "test-key-1 ")
-    assert ai.get_client().api_key == "test-key-1"
-    secrets.set("anthropic_api_key", "test-key-2")
-    assert ai.get_client().api_key == "test-key-2"
-    secrets.delete("anthropic_api_key")
+        services.claude()
+    services.keys.set("anthropic_api_key", "test-key-1 ")
+    assert services.claude().api_key == "test-key-1"
+    services.keys.set("anthropic_api_key", "test-key-2")
+    assert services.claude().api_key == "test-key-2"
+    services.keys.delete("anthropic_api_key")
     with pytest.raises(ai.AIUnavailable):
-        ai.get_client()
+        services.claude()
 
 
-def test_singletons_share_one_object(memory_keyring):
-    """Singleton: везде один и тот же объект; клиент Claude не пересоздаётся, пока ключ тот же."""
-    from budget import ai, secrets
-    assert secrets.KeyStore.instance() is secrets.KeyStore.instance()
-    secrets.set("anthropic_api_key", "test-key")
-    assert ai.get_client() is ai.get_client()
-    # Цена Singleton для тестов: состояние живёт между тестами, его приходится сбрасывать руками
-    ai.ClaudeClient.reset()
-    secrets.KeyStore.reset()
+def test_keyring_store_and_production_services(memory_keyring, monkeypatch, tmp_path):
+    """Настоящее хранилище пишет в keyring (здесь — в памяти); production() собирает его и путь к базе."""
+    from budget import db, services as services_module
+    from budget.secrets import KeyringStore
+    store = KeyringStore()
+    store.set("csfloat_api_key", " c-key ")
+    assert store.get("csfloat_api_key") == "c-key" and memory_keyring[("budget-app", "csfloat_api_key")] == "c-key"
+    store.delete("csfloat_api_key")
+    assert not store.is_set("csfloat_api_key")
+    monkeypatch.setattr(db, "DB_PATH", tmp_path / "prod.db")
+    prod = services_module.production()
+    assert isinstance(prod.keys, KeyringStore) and prod.db_path == tmp_path / "prod.db"
+    assert [step.name for step in prod.sync_steps()] == ["Курсы Нацбанка", "Binance", "Скины CS2", "Акции"]

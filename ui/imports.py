@@ -2,11 +2,11 @@ import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
 
-from budget import ai, secrets, securities, sync
+from budget import ai, securities, sync
 from budget.importer import import_pdf
 from budget.repositories import StatementRepository, TransactionRepository
 from budget.parsers import BANK_NAMES
-from ui.common import BAD, GOOD, REF_GRAY, conn, merged_periods, rgba, show, style
+from ui.common import BAD, GOOD, REF_GRAY, conn, merged_periods, rgba, services, show, style
 
 SOURCE_NAMES = {**BANK_NAMES, "halyk_invest": "Halyk Invest (бумаги)"}
 
@@ -77,19 +77,19 @@ if files and st.button("Загрузить", type="primary", icon=":material/upl
             st.success("\n".join(lines), icon=":material/check_circle:" if all_ok else ":material/info:")
     if securities_loaded:
         with st.spinner("Обновляю котировки иностранных акций…"):
-            for name, ok, msg in sync.run_all(c, only=["Курсы Нацбанка", "Акции"]):
+            for name, ok, msg in sync.run_all(c, services().sync_steps(), only=["Курсы Нацбанка", "Акции"]):
                 (st.caption if ok else st.error)(f"{name}: {msg}")
 
 uncat = TransactionRepository(c).count_merchants_for_ai()
 if uncat:
     st.divider()
     st.markdown(f"**Мерчантов без категории: {uncat}.** Claude разметит их один раз, дальше правило применяется само.")
-    if not secrets.is_set("anthropic_api_key"):
+    if not services().keys.is_set("anthropic_api_key"):
         st.caption("Добавь ключ Anthropic в Настройках, чтобы включить разметку.")
     elif st.button("Разметить с Claude", icon=":material/auto_awesome:"):
         with st.spinner("Claude размечает…"):
             try:
-                n = ai.categorize_with_claude(c)
+                n = ai.categorize_with_claude(c, services().claude())
                 st.success(f"Размечено мерчантов: {n}. Проверить и поправить можно в «Операциях».")
             except Exception as e:
                 st.error(f"Не получилось: {e}")

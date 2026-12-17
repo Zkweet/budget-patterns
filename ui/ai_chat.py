@@ -5,9 +5,9 @@ from datetime import date, datetime, timedelta
 import anthropic
 import streamlit as st
 
-from budget import ai, chats, db, secrets
+from budget import ai, chats, db
 from budget.repositories import TransactionRepository
-from ui.common import conn, icon, md_plain
+from ui.common import conn, icon, md_plain, services
 
 TOOL_LABELS = {
     "get_net_worth": "капитал и остатки",
@@ -22,7 +22,7 @@ TYPING = '<div class="ai-typing"><i></i><i></i><i></i></div>'
 SHOWN = 5   # столько недавних диалогов видно сразу, остальные — под «Ещё»
 
 ss = st.session_state
-key_ok = secrets.is_set("anthropic_api_key")
+key_ok = services().keys.is_set("anthropic_api_key")
 c = conn()
 today = date.today()
 
@@ -38,7 +38,7 @@ def open_chat(chat: dict | None = None) -> None:
 
 def pick_chat(chat_id: int) -> None:
     """Строка «Недавних диалогов»: колбэк срабатывает до перезапуска страницы, пустой экран уже не рисуется."""
-    with db.session() as s:
+    with db.session(services().db_path) as s:
         open_chat(chats.load(s, chat_id))
 
 
@@ -70,7 +70,7 @@ def confirm_delete(chat_id: int, title: str) -> None:
     st.write(f"«{md_plain(title)}» — вернуть его будет нельзя.")
     yes, no = st.columns(2)
     if yes.button("Удалить", type="primary", width="stretch"):
-        with db.session() as s:
+        with db.session(services().db_path) as s:
             chats.delete(s, chat_id)
         st.rerun()
     if no.button("Отмена", width="stretch"):
@@ -153,7 +153,7 @@ if uncat:
     if col2.button("Разметить", width="stretch"):
         with st.spinner("Claude размечает…"):
             try:
-                st.success(f"Размечено: {ai.categorize_with_claude(c)}")
+                st.success(f"Размечено: {ai.categorize_with_claude(c, services().claude())}")
             except Exception as e:
                 st.error(str(e))
 
@@ -202,7 +202,7 @@ if prompt:
                 body.markdown("".join(draft) + " ▌")
 
         try:
-            answer = ai.run_turn(ss.ai_history, ss.ai_system, on_tool=on_tool, on_text=on_text)
+            answer = ai.run_turn(ss.ai_history, ss.ai_system, services().claude(), on_tool=on_tool, on_text=on_text)
             ok = True
             status.update(label="Готово", state="complete")
             tools = list(dict.fromkeys(used))
