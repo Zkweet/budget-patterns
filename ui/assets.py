@@ -6,6 +6,7 @@ import streamlit as st
 
 from budget import analytics, secrets
 from budget.db import get_setting
+from budget.repositories import ManualAssetRepository, StockPositionRepository
 from ui.common import (
     BAD, CLASS_ORDER, GOOD, class_color, conn, fmt_kzt, fmt_money, fmt_short, hbar_layout, run_sync, show,
     show_sync_flash, top_n,
@@ -29,6 +30,11 @@ def ranked_bars(labels, values, color, key, texts=None, height=None) -> None:
 
 def short(name: str, n: int = 34) -> str:
     return name if len(name) <= n else name[: n - 1] + "…"
+
+
+def day_or_today(value) -> str:
+    """Дата из таблицы на экране; пустая ячейка — сегодня."""
+    return str(value) if value is not None and not pd.isna(value) else date.today().isoformat()
 
 
 def iso_date(s: str | None) -> date | None:
@@ -121,9 +127,7 @@ if section == "Акции":
         st.caption("Позиции обновляются из выписки с лицевого счёта Halyk (страница «Выписки», файл HTML) или вручную. "
                    "Цены иностранных акций (US) подтягиваются автоматически, казахстанских (KZ) — вводи сам: "
                    "у KASE нет бесплатного API.")
-        pos = pd.read_sql_query(
-            "SELECT ticker, name, market, currency, quantity, avg_price, manual_price, price_date, isin "
-            "FROM stock_positions ORDER BY market, ticker", c)
+        pos = StockPositionRepository(c).as_table()
         pos["price_date"] = pd.to_datetime(pos["price_date"]).dt.date
         missing = pos[(pos["market"] == "KZ") & pos["manual_price"].isna()]["ticker"].tolist()
         if missing:
@@ -148,25 +152,24 @@ if section == "Акции":
         )
         if st.button("Сохранить позиции", type="primary"):
             rows = edited.dropna(subset=["ticker", "quantity"])
-            c.execute("DELETE FROM stock_positions")
+            positions = StockPositionRepository(c)
+            positions.delete_all()
             for r in rows.to_dict("records"):
                 pdate = r.get("price_date")
                 if r.get("manual_price") and (pdate is None or pd.isna(pdate)):
                     pdate = date.today()
                 isin = r.get("isin")
-                c.execute(
-                    "INSERT INTO stock_positions(ticker, name, market, currency, quantity, avg_price, manual_price, "
-                    "price_date, isin) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                    (str(r["ticker"]).strip().upper(), r.get("name"), r["market"], r["currency"], float(r["quantity"]),
-                     None if pd.isna(r.get("avg_price")) else r.get("avg_price"),
-                     None if pd.isna(r.get("manual_price")) else r.get("manual_price"),
-                     None if pdate is None or pd.isna(pdate) else str(pdate),
-                     None if isin is None or pd.isna(isin) or not str(isin).strip() else str(isin)),
+                ticker = str(r["ticker"]).strip().upper()
+                positions.add(
+                    ticker, r.get("name"), r["market"], r["currency"], float(r["quantity"]),
+                    None if isin is None or pd.isna(isin) or not str(isin).strip() else str(isin),
+                    avg_price=None if pd.isna(r.get("avg_price")) else r.get("avg_price"),
+                    manual_price=None if pd.isna(r.get("manual_price")) else r.get("manual_price"),
+                    price_date=None if pdate is None or pd.isna(pdate) else str(pdate),
                 )
                 if isin and not pd.isna(isin):
                     # исправленный вручную тикер запоминаем для этого ISIN
-                    c.execute("INSERT OR REPLACE INTO isin_map(isin, ticker, market, currency, name) VALUES (?, ?, ?, ?, ?)",
-                              (str(isin), str(r["ticker"]).strip().upper(), r["market"], r["currency"], r.get("name")))
+                    positions.remember_ticker(str(isin), ticker, r["market"], r["currency"], r.get("name"))
             c.commit()
             st.toast("Позиции сохранены", icon=":material/check_circle:")
             st.rerun()
@@ -255,8 +258,7 @@ if section == "Скины CS2":
 if section == "Другие активы":
     with body:
         st.caption("То, чего нет в выписках: Kaspi Депозит, наличные, деньги на брокерском счёте и т.п.")
-        man = pd.read_sql_query(
-            "SELECT name, asset_class, currency, amount, updated_at FROM manual_assets ORDER BY name", c)
+        man = ManualAssetRepository(c).as_table()
         man["updated_at"] = pd.to_datetime(man["updated_at"]).dt.date
         edited_m = st.data_editor(
             man, num_rows="dynamic", width="stretch", key="manual_editor",
@@ -272,14 +274,11 @@ if section == "Другие активы":
             },
         )
         if st.button("Сохранить", type="primary", key="save_manual"):
-            c.execute("DELETE FROM manual_assets")
-            for r in edited_m.dropna(subset=["name", "amount"]).to_dict("records"):
-                upd = r.get("updated_at")
-                c.execute(
-                    "INSERT INTO manual_assets(name, asset_class, currency, amount, updated_at) VALUES (?, ?, ?, ?, ?)",
-                    (r["name"], r.get("asset_class") or "bank", r.get("currency") or "KZT", float(r["amount"]),
-                     str(upd) if upd is not None and not pd.isna(upd) else date.today().isoformat()),
-                )
+            ManualAssetRepository(c).replace_all([
+                (r["name"], r.get("asset_class") or "bank", r.get("currency") or "KZT", float(r["amount"]),
+                 day_or_today(r.get("updated_at")))
+                for r in edited_m.dropna(subset=["name", "amount"]).to_dict("records")
+            ])
             c.commit()
             st.toast("Сохранено", icon=":material/check_circle:")
             st.rerun()

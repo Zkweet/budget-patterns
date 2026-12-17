@@ -15,6 +15,7 @@ from .connectors import fx_nbk, quotes
 from .connectors.binance import DEFAULT_BASE, Binance
 from .db import get_setting
 from .holdings import Holding, kzt, save_holdings, total_kzt
+from .repositories import StockPositionRepository
 from .skin_pricing import CSFloatInventoryValuation, Progress, SkinValuation, SteamListingsValuation, ValuationUnavailable
 
 DUST_KZT = 1   # крипту дешевле 1 ₸ не храним
@@ -116,7 +117,7 @@ class StocksSource(AssetSource):
     asset_class = "stocks"
 
     def fetch(self, conn, progress):
-        us = [r["ticker"] for r in conn.execute("SELECT ticker FROM stock_positions WHERE market = 'US'")]
+        us = StockPositionRepository(conn).us_tickers()
         prices = quotes.last_prices(us) if us else {}
         holdings = [
             Holding(v["ticker"], v["quantity"], v["price"], v["currency"], v["value_kzt"],

@@ -5,7 +5,7 @@ import plotly.graph_objects as go
 import streamlit as st
 
 from budget import analytics
-from budget.repositories import TransactionRepository
+from budget.repositories import NetWorthRepository, TransactionRepository
 from ui.common import (
     CLASS_ORDER, MONTHS_RU_FULL, REF_GRAY, STRONG, class_color, conn, fmt_kzt, fmt_short, fmt_signed, fresh_list,
     hbar_layout, hero_card, kind_color, mode, month_label, rgba, run_sync, shade, share_list, show,
@@ -34,10 +34,7 @@ today = date.today()
 # --- Ключевые цифры ----------------------------------------------------------------
 hist = analytics.networth_history(c)
 totals = hist.sum(axis=1) if not hist.empty else pd.Series(dtype=float)
-prev = c.execute(
-    "SELECT date, SUM(value_kzt) v FROM networth_snapshots WHERE date < ? GROUP BY date ORDER BY date DESC LIMIT 1",
-    (today.isoformat(),),
-).fetchone()
+prev = NetWorthRepository(c).last_before(today.isoformat())
 cf = analytics.cashflow_by_month(c, 12)
 
 cur_from, prev_from = today - timedelta(days=29), today - timedelta(days=59)

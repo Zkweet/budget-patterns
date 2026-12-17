@@ -4,7 +4,7 @@ import streamlit as st
 
 from budget import ai, secrets, securities, sync
 from budget.importer import import_pdf
-from budget.repositories import TransactionRepository
+from budget.repositories import StatementRepository, TransactionRepository
 from budget.parsers import BANK_NAMES
 from ui.common import BAD, GOOD, REF_GRAY, conn, merged_periods, rgba, show, style
 
@@ -96,9 +96,7 @@ if uncat:
 
 st.divider()
 st.subheader("Загруженные выписки")
-hist = pd.read_sql_query(
-    "SELECT bank, period_from, period_to, imported_at, tx_new, tx_dup, check_status, check_note "
-    "FROM statements ORDER BY imported_at DESC", c)
+hist = StatementRepository(c).history_table()
 if hist.empty:
     st.caption("Пока ничего не загружено.")
 else:

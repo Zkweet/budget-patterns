@@ -13,6 +13,7 @@ from datetime import date, datetime
 from html.parser import HTMLParser
 
 from .money import file_hash
+from .repositories import StatementRepository, StockPositionRepository
 
 # Простые акции на KASE: ISIN → (тикер, короткое название)
 KASE_SHARES = {
@@ -107,7 +108,8 @@ def parse(html: str) -> SecuritiesStatement:
 
 def resolve_isin(conn: sqlite3.Connection, isin: str, name: str) -> dict:
     """→ {ticker, market, currency, name}. Результат кешируется в isin_map."""
-    row = conn.execute("SELECT * FROM isin_map WHERE isin = ?", (isin,)).fetchone()
+    positions = StockPositionRepository(conn)
+    row = positions.ticker_for(isin)
     if row:
         return dict(row)
     if isin in KASE_SHARES:
@@ -128,10 +130,7 @@ def resolve_isin(conn: sqlite3.Connection, isin: str, name: str) -> dict:
         except Exception:
             pass  # без сети тикер останется ISIN — его можно поправить руками
     if info["ticker"] != isin:  # кешируем только удачные сопоставления
-        conn.execute(
-            "INSERT OR REPLACE INTO isin_map(isin, ticker, market, currency, name) VALUES (?, ?, ?, ?, ?)",
-            (isin, info["ticker"], info["market"], info["currency"], info["name"]),
-        )
+        positions.remember_ticker(isin, info["ticker"], info["market"], info["currency"], info["name"])
     info["isin"] = isin
     return info
 
@@ -149,9 +148,10 @@ class SecuritiesImportResult:
 
 
 def import_html(conn: sqlite3.Connection, data: bytes) -> SecuritiesImportResult:
+    statements, positions = StatementRepository(conn), StockPositionRepository(conn)
     res = SecuritiesImportResult()
     fh = file_hash(data)
-    if conn.execute("SELECT 1 FROM statements WHERE file_hash = ?", (fh,)).fetchone():
+    if statements.exists(fh):
         res.status = "duplicate"
         return res
     st = parse(data.decode("utf-8", errors="replace"))
@@ -160,9 +160,7 @@ def import_html(conn: sqlite3.Connection, data: bytes) -> SecuritiesImportResult
         return res
     res.as_of = st.as_of.isoformat() if st.as_of else ""
 
-    last = conn.execute(
-        "SELECT MAX(period_to) d FROM statements WHERE bank = 'halyk_invest'"
-    ).fetchone()["d"]
+    last = statements.last_period_end("halyk_invest")
     if last and res.as_of and res.as_of < last:
         res.status = "older"  # позиции из старой выписки не перезаписывают более свежие
         return res
@@ -173,31 +171,22 @@ def import_html(conn: sqlite3.Connection, data: bytes) -> SecuritiesImportResult
         seen.add(h.isin)
         if info["ticker"] == h.isin and info["market"] == "US":
             res.unresolved.append(h.name)
-        existing = conn.execute("SELECT id, quantity FROM stock_positions WHERE isin = ?", (h.isin,)).fetchone()
+        existing = positions.by_isin(h.isin)
         if existing:
             if existing["quantity"] != h.quantity:
-                conn.execute("UPDATE stock_positions SET quantity = ? WHERE id = ?", (h.quantity, existing["id"]))
+                positions.set_quantity(existing["id"], h.quantity)
                 res.updated.append(f"{info['ticker']}: {existing['quantity']:g} → {h.quantity:g}")
         else:
-            conn.execute(
-                "INSERT INTO stock_positions(ticker, name, market, currency, quantity, isin) VALUES (?, ?, ?, ?, ?, ?)",
-                (info["ticker"], info["name"], info["market"], info["currency"], h.quantity, h.isin),
-            )
+            positions.add(info["ticker"], info["name"], info["market"], info["currency"], h.quantity, h.isin)
             res.added.append(f"{info['ticker']} × {h.quantity:g}")
 
-    for r in conn.execute("SELECT id, ticker, isin FROM stock_positions WHERE isin IS NOT NULL").fetchall():
+    for r in positions.with_isin():
         if r["isin"] not in seen:  # бумаги нет в свежей выписке — значит, продана
-            conn.execute("DELETE FROM stock_positions WHERE id = ?", (r["id"],))
+            positions.delete(r["id"])
             res.removed.append(r["ticker"])
 
-    res.need_price = [
-        r["ticker"] for r in conn.execute(
-            "SELECT ticker FROM stock_positions WHERE market = 'KZ' AND manual_price IS NULL ORDER BY ticker")
-    ]
-    conn.execute(
-        "INSERT INTO statements(file_hash, bank, period_from, period_to, tx_new, check_status, check_note) "
-        "VALUES (?, 'halyk_invest', ?, ?, ?, 'n/a', ?)",
-        (fh, res.as_of, res.as_of, len(st.holdings), f"позиций: {len(st.holdings)}"),
-    )
+    res.need_price = positions.kz_without_price()
+    statements.add(fh, "halyk_invest", res.as_of, res.as_of, "n/a", f"позиций: {len(st.holdings)}",
+                   tx_new=len(st.holdings))
     conn.commit()
     return res

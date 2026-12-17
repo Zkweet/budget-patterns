@@ -11,6 +11,8 @@ import sqlite3
 from dataclasses import astuple, dataclass
 from typing import TYPE_CHECKING
 
+import pandas as pd
+
 if TYPE_CHECKING:
     from .holdings import Holding
 
@@ -49,13 +51,22 @@ class StatementRepository:
         return self.conn.execute("SELECT 1 FROM statements WHERE file_hash = ?", (file_hash,)).fetchone() is not None
 
     def add(self, file_hash: str, bank: str, period_from: str | None, period_to: str | None,
-            check_status: str, check_note: str) -> int:
+            check_status: str, check_note: str, tx_new: int = 0) -> int:
         cur = self.conn.execute(
-            "INSERT INTO statements(file_hash, bank, period_from, period_to, check_status, check_note) "
-            "VALUES (?, ?, ?, ?, ?, ?)",
-            (file_hash, bank, period_from, period_to, check_status, check_note),
+            "INSERT INTO statements(file_hash, bank, period_from, period_to, tx_new, check_status, check_note) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (file_hash, bank, period_from, period_to, tx_new, check_status, check_note),
         )
         return cur.lastrowid
+
+    def history_table(self) -> pd.DataFrame:
+        """Загруженные выписки, новые первыми — для таблицы на странице «Выписки»."""
+        return pd.read_sql_query(
+            "SELECT bank, period_from, period_to, imported_at, tx_new, tx_dup, check_status, check_note "
+            "FROM statements ORDER BY imported_at DESC", self.conn)
+
+    def last_period_end(self, bank: str) -> str | None:
+        return self.conn.execute("SELECT MAX(period_to) d FROM statements WHERE bank = ?", (bank,)).fetchone()["d"]
 
     def set_counts(self, statement_id: int, new: int, duplicates: int) -> None:
         self.conn.execute("UPDATE statements SET tx_new = ?, tx_dup = ? WHERE id = ?", (new, duplicates, statement_id))
@@ -201,3 +212,86 @@ class HoldingRepository:
             [(day, asset_class, h.asset, h.quantity, h.price, h.price_ccy, h.value_kzt,
               json.dumps(h.extra, ensure_ascii=False)) for h in holdings],
         )
+
+
+class StockPositionRepository:
+    """Позиции брокерского счёта (stock_positions) и кеш сопоставлений ISIN → тикер (isin_map)."""
+
+    def __init__(self, conn: sqlite3.Connection) -> None:
+        self.conn = conn
+
+    def as_table(self) -> pd.DataFrame:
+        """Позиции для редактируемой таблицы на странице «Активы»."""
+        return pd.read_sql_query(
+            "SELECT ticker, name, market, currency, quantity, avg_price, manual_price, price_date, isin "
+            "FROM stock_positions ORDER BY market, ticker", self.conn)
+
+    def by_isin(self, isin: str) -> sqlite3.Row | None:
+        return self.conn.execute("SELECT id, quantity FROM stock_positions WHERE isin = ?", (isin,)).fetchone()
+
+    def with_isin(self) -> list[sqlite3.Row]:
+        return self.conn.execute("SELECT id, ticker, isin FROM stock_positions WHERE isin IS NOT NULL").fetchall()
+
+    def us_tickers(self) -> list[str]:
+        return [r["ticker"] for r in self.conn.execute("SELECT ticker FROM stock_positions WHERE market = 'US'")]
+
+    def kz_without_price(self) -> list[str]:
+        """Казахстанские бумаги без ручной цены: для них нет котировок, цену вводят руками."""
+        return [r["ticker"] for r in self.conn.execute(
+            "SELECT ticker FROM stock_positions WHERE market = 'KZ' AND manual_price IS NULL ORDER BY ticker")]
+
+    def add(self, ticker: str, name: str | None, market: str, currency: str, quantity: float, isin: str | None,
+            avg_price: float | None = None, manual_price: float | None = None, price_date: str | None = None) -> None:
+        self.conn.execute(
+            "INSERT INTO stock_positions(ticker, name, market, currency, quantity, avg_price, manual_price, "
+            "price_date, isin) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (ticker, name, market, currency, quantity, avg_price, manual_price, price_date, isin),
+        )
+
+    def set_quantity(self, position_id: int, quantity: float) -> None:
+        self.conn.execute("UPDATE stock_positions SET quantity = ? WHERE id = ?", (quantity, position_id))
+
+    def delete(self, position_id: int) -> None:
+        self.conn.execute("DELETE FROM stock_positions WHERE id = ?", (position_id,))
+
+    def delete_all(self) -> None:
+        self.conn.execute("DELETE FROM stock_positions")
+
+    def ticker_for(self, isin: str) -> sqlite3.Row | None:
+        return self.conn.execute("SELECT * FROM isin_map WHERE isin = ?", (isin,)).fetchone()
+
+    def remember_ticker(self, isin: str, ticker: str, market: str, currency: str, name: str | None) -> None:
+        self.conn.execute(
+            "INSERT OR REPLACE INTO isin_map(isin, ticker, market, currency, name) VALUES (?, ?, ?, ?, ?)",
+            (isin, ticker, market, currency, name),
+        )
+
+
+class ManualAssetRepository:
+    """Активы, которые вводятся руками: депозиты в других банках, наличные, крипта вне Binance."""
+
+    def __init__(self, conn: sqlite3.Connection) -> None:
+        self.conn = conn
+
+    def as_table(self) -> pd.DataFrame:
+        return pd.read_sql_query(
+            "SELECT name, asset_class, currency, amount, updated_at FROM manual_assets ORDER BY name", self.conn)
+
+    def replace_all(self, rows: list[tuple[str, str, str, float, str]]) -> None:
+        """rows: (name, asset_class, currency, amount, updated_at). Таблица целиком заменяется тем, что на экране."""
+        self.conn.execute("DELETE FROM manual_assets")
+        self.conn.executemany(
+            "INSERT INTO manual_assets(name, asset_class, currency, amount, updated_at) VALUES (?, ?, ?, ?, ?)", rows
+        )
+
+
+class NetWorthRepository:
+    def __init__(self, conn: sqlite3.Connection) -> None:
+        self.conn = conn
+
+    def last_before(self, day: str) -> sqlite3.Row | None:
+        """Последний снимок капитала до указанного дня: date, v (сумма по классам)."""
+        return self.conn.execute(
+            "SELECT date, SUM(value_kzt) v FROM networth_snapshots WHERE date < ? GROUP BY date ORDER BY date DESC LIMIT 1",
+            (day,),
+        ).fetchone()
