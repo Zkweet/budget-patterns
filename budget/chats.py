@@ -1,10 +1,13 @@
 """Сохранённые диалоги с AI-аналитиком (таблица ai_chats).
 
-Беседа хранится целиком: то, что видно на экране (display), история для API (history) и системный промпт,
-с которым она началась. Чтобы диалог можно было продолжить после перезапуска, промпт и история должны
-вернуться в API ровно такими, какими уходили: блоки размышлений модели подписаны, и подпись привязана
-к системному промпту, набору инструментов и всем предыдущим сообщениям. Поэтому здесь ничего не правится —
-история только дописывается и целиком перезаписывается после каждого завершённого хода.
+Беседа хранится целиком: то, что видно на экране (display), история для API (history) в формате провайдера,
+с которым шла беседа (provider), и системный промпт, с которым она началась. Чтобы диалог можно было продолжить
+после перезапуска, промпт и история должны вернуться в API ровно такими, какими уходили: блоки размышлений модели
+подписаны, и подпись привязана к системному промпту, набору инструментов и всем предыдущим сообщениям. Поэтому
+здесь ничего не правится — история только дописывается и целиком перезаписывается после каждого хода.
+
+Если отправить историю как есть нельзя (в Настройках выбран другой провайдер или изменился набор инструментов),
+беседа продолжается с того, что видно на экране: вопросы и ответы без вызовов инструментов и размышлений.
 """
 from __future__ import annotations
 
@@ -13,7 +16,12 @@ import json
 import sqlite3
 from datetime import date, datetime
 
+from typing import TYPE_CHECKING
+
 from . import ai
+
+if TYPE_CHECKING:
+    from .ai_providers import AIProvider
 
 KEEP = 20        # сколько последних диалогов хранится; более старые удаляются при создании нового
 TITLE_LEN = 70
@@ -31,37 +39,28 @@ def tools_key() -> str:
     return hashlib.sha256(canon.encode()).hexdigest()[:16]
 
 
-def strip_thinking(history: list) -> list:
-    """История без блоков размышлений (текст и вызовы инструментов остаются).
-
-    Нужна, когда набор инструментов с момента беседы изменился: подписи старых размышлений к нему уже
-    не подходят, и API отклонил бы такую историю. Убирать можно только все блоки сразу.
-    """
-    out = []
-    for m in history:
-        if m["role"] == "assistant" and isinstance(m["content"], list):
-            kept = [b for b in m["content"] if b.get("type") not in ("thinking", "redacted_thinking")]
-            m = {**m, "content": kept or m["content"]}
-        out.append(m)
-    return out
+def from_display(display: list, provider: AIProvider) -> list:
+    """История для API, собранная из того, что видно на экране: текст вопросов и ответов в формате провайдера."""
+    return [provider.message(m["role"], [m["text"]]) for m in display]
 
 
-def save(conn: sqlite3.Connection, chat_id: int | None, *, system: str, history: list, display: list,
-         now: datetime | None = None) -> int:
+def save(conn: sqlite3.Connection, chat_id: int | None, *, provider: str, system: str, history: list,
+         display: list, now: datetime | None = None) -> int:
     """Записать беседу после завершённого хода: новую — создать, открытую — обновить. Возвращает её id."""
     stamp = (now or datetime.now()).isoformat(sep=" ", timespec="seconds")
-    body = (json.dumps(history, ensure_ascii=False), json.dumps(display, ensure_ascii=False), tools_key(), stamp)
+    body = (provider, json.dumps(history, ensure_ascii=False), json.dumps(display, ensure_ascii=False), tools_key(),
+            stamp)
     if chat_id is not None:
         cur = conn.execute(
-            "UPDATE ai_chats SET history = ?, display = ?, tools_key = ?, updated_at = ? WHERE id = ?",
+            "UPDATE ai_chats SET provider = ?, history = ?, display = ?, tools_key = ?, updated_at = ? WHERE id = ?",
             (*body, chat_id),
         )
         if cur.rowcount:
             return chat_id
     # Новая беседа — или открытую тем временем удалили (например, в другой вкладке)
     cur = conn.execute(
-        "INSERT INTO ai_chats(title, system, history, display, tools_key, updated_at, created_at) "
-        "VALUES(?, ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO ai_chats(title, system, provider, history, display, tools_key, updated_at, created_at) "
+        "VALUES(?, ?, ?, ?, ?, ?, ?, ?)",
         (title_of(display[0]["text"]), system, *body, stamp),
     )
     conn.execute(
@@ -71,16 +70,18 @@ def save(conn: sqlite3.Connection, chat_id: int | None, *, system: str, history:
     return cur.lastrowid
 
 
-def load(conn: sqlite3.Connection, chat_id: int) -> dict | None:
-    """Беседа для продолжения: day — день последнего хода (тогда модель в последний раз знала дату)."""
+def load(conn: sqlite3.Connection, chat_id: int, provider: AIProvider) -> dict | None:
+    """Беседа для продолжения с этим провайдером: day — день последнего хода (тогда модель в последний раз знала дату)."""
     row = conn.execute("SELECT * FROM ai_chats WHERE id = ?", (chat_id,)).fetchone()
     if not row:
         return None
-    history = json.loads(row["history"])
-    if row["tools_key"] != tools_key():
-        history = strip_thinking(history)
-    return {"id": row["id"], "title": row["title"], "system": row["system"], "history": history,
-            "display": json.loads(row["display"]), "day": date.fromisoformat(row["updated_at"][:10])}
+    display = json.loads(row["display"])
+    if row["provider"] == provider.name and row["tools_key"] == tools_key():
+        history = json.loads(row["history"])
+    else:
+        history = from_display(display, provider)
+    return {"id": row["id"], "title": row["title"], "system": row["system"], "provider": provider.name,
+            "history": history, "display": display, "day": date.fromisoformat(row["updated_at"][:10])}
 
 
 def recent(conn: sqlite3.Connection, limit: int = KEEP) -> list[dict]:

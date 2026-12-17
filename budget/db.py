@@ -163,6 +163,11 @@ def _migrate(conn: sqlite3.Connection) -> None:
     if "isin" not in cols:
         conn.execute("ALTER TABLE stock_positions ADD COLUMN isin TEXT")
         conn.commit()
+    # Провайдер ИИ, с которым шла беседа: до появления Gemini все беседы были с Claude
+    cols = {r["name"] for r in conn.execute("PRAGMA table_info(ai_chats)")}
+    if "provider" not in cols:
+        conn.execute("ALTER TABLE ai_chats ADD COLUMN provider TEXT NOT NULL DEFAULT 'claude'")
+        conn.commit()
 
 
 def connect(path: Path | str | None = None) -> sqlite3.Connection:

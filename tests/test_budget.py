@@ -447,6 +447,7 @@ def test_ai_streaming_turn(conn, monkeypatch):
     from types import SimpleNamespace as NS
 
     from budget import ai
+    from budget.ai_providers import ClaudeProvider
 
     class Stream:
         def __init__(self, chunks, final):
@@ -484,14 +485,16 @@ def test_ai_streaming_turn(conn, monkeypatch):
     old = [{"role": "user", "content": "старый вопрос"}, {"role": "assistant", "content": "старый ответ"}]
     history = [*old, {"role": "user", "content": "Сколько у меня денег?"}]
     seen, tools = [], []
-    answer = ai.run_turn(history, "system", client, on_tool=lambda name, args: tools.append(name), on_text=seen.append)
+    answer = ClaudeProvider(client).run_turn(history, "system", on_tool=lambda name, args: tools.append(name),
+                                             on_text=seen.append)
     assert answer == "Капитал 1 000 ₸"
     # None — начало запроса к модели: черновик «Сейчас посмотрю.» в ответ не входит
     assert seen == [None, "Сейчас ", "посмотрю.", None, "Капитал ", "1 000 ₸"]
     assert tools == ["get_net_worth"]
     assert history[:2] == old and [m["role"] for m in history[2:]] == ["user", "assistant", "user", "assistant"]
     assert history[4]["content"][0]["type"] == "tool_result" and history[4]["content"][0]["tool_use_id"] == "t1"
-    assert all(c["model"] == ai.MODEL and c["betas"] == ai.BETAS and c["fallbacks"] == ai.FALLBACKS for c in calls)
+    assert all(c["model"] == ClaudeProvider.MODEL and c["betas"] == ClaudeProvider.BETAS
+               and c["fallbacks"] == ClaudeProvider.FALLBACKS for c in calls)
 
     # вызов инструмента, оборванный на лимите длины, не выполняется; незавершённый ход убирается из истории
     class Cut:
@@ -502,7 +505,8 @@ def test_ai_streaming_turn(conn, monkeypatch):
     client = NS(beta=NS(messages=Cut()))
     history = [*old, {"role": "user", "content": "вопрос"}]
     with pytest.raises(ai.AIUnavailable):
-        ai.run_turn(history, "system", client, on_tool=lambda name, args: tools.append(name), on_text=seen.append)
+        ClaudeProvider(client).run_turn(history, "system", on_tool=lambda name, args: tools.append(name),
+                                        on_text=seen.append)
     assert history == old and tools == ["get_net_worth"]
 
     # без on_text — обычный запрос, как раньше
@@ -511,7 +515,7 @@ def test_ai_streaming_turn(conn, monkeypatch):
             return NS(stop_reason="end_turn", content=[NS(type="text", text="ок")])
 
     client = NS(beta=NS(messages=Plain()))
-    assert ai.run_turn([{"role": "user", "content": "вопрос"}], "system", client) == "ок"
+    assert ClaudeProvider(client).run_turn([{"role": "user", "content": "вопрос"}], "system") == "ок"
 
 
 def test_ai_chat_survives_restart(conn, monkeypatch):
@@ -524,6 +528,7 @@ def test_ai_chat_survives_restart(conn, monkeypatch):
     from anthropic.types.beta import BetaTextBlock, BetaThinkingBlock, BetaToolUseBlock
 
     from budget import ai, chats
+    from budget.ai_providers import ClaudeProvider, GeminiProvider
 
     sent = []
 
@@ -536,59 +541,70 @@ def test_ai_chat_survives_restart(conn, monkeypatch):
                     think, BetaToolUseBlock(type="tool_use", id="t1", name="get_net_worth", input={})])
             return NS(stop_reason="end_turn", content=[think, BetaTextBlock(type="text", text=f"Ответ {len(sent)}")])
 
-    client = NS(beta=NS(messages=Messages()))
+    claude = ClaudeProvider(NS(beta=NS(messages=Messages())))
     day1, day2 = date(2026, 11, 19), date(2026, 11, 20)
     system = ai.build_system(day1)
-    history = [ai.user_message("Сколько у меня денег?", day1, day1)]
+    history = [ai.user_message(claude, "Сколько у меня денег?", day1, day1)]
     assert history == [{"role": "user", "content": "Сколько у меня денег?"}]   # в тот же день — без пометки
-    assert ai.run_turn(history, system, client) == "Ответ 2"
+    assert claude.run_turn(history, system) == "Ответ 2"
     # ответы модели лежат в истории обычными словарями, подпись размышлений не тронута
     assert history[1]["content"] == [{"type": "thinking", "thinking": "", "signature": "sig1"},
                                       {"type": "tool_use", "id": "t1", "name": "get_net_worth", "input": {}}]
     display = [{"role": "user", "text": "Сколько у меня денег?"}, {"role": "assistant", "text": "Ответ 2", "tools": []}]
-    cid = chats.save(conn, None, system=system, history=history, display=display, now=datetime(2026, 11, 19, 21, 5))
+    cid = chats.save(conn, None, provider="claude", system=system, history=history, display=display,
+                     now=datetime(2026, 11, 19, 21, 5))
     conn.commit()
     before = json.dumps(history, ensure_ascii=False)
 
     # «перезапуск»: беседа читается из базы и продолжается на следующий день
-    chat = chats.load(conn, cid)
+    chat = chats.load(conn, cid, claude)
     assert (chat["system"], chat["display"], chat["day"]) == (system, display, day1)
     restored = chat["history"]
     assert json.dumps(restored, ensure_ascii=False) == before
-    restored.append(ai.user_message("А сегодня?", day2, chat["day"]))
+    restored.append(ai.user_message(claude, "А сегодня?", day2, chat["day"]))
     note, question = restored[-1]["content"]   # дата сменилась: перед вопросом — пометка приложения
     assert "20.11.2026" in note["text"] and question == {"type": "text", "text": "А сегодня?"}
-    assert ai.run_turn(restored, chat["system"], client) == "Ответ 3"
+    assert claude.run_turn(restored, chat["system"]) == "Ответ 3"
     first, third = json.loads(sent[0]), json.loads(sent[2])
     assert third["system"] == first["system"] == system
     assert json.dumps(third["messages"][:4], ensure_ascii=False) == before and len(third["messages"]) == 5
 
     display += [{"role": "user", "text": "А сегодня?"}, {"role": "assistant", "text": "Ответ 3", "tools": []}]
-    assert chats.save(conn, cid, system=system, history=restored, display=display, now=datetime(2026, 11, 20, 9)) == cid
+    assert chats.save(conn, cid, provider="claude", system=system, history=restored, display=display,
+                      now=datetime(2026, 11, 20, 9)) == cid
     assert chats.recent(conn) == [{"id": cid, "title": "Сколько у меня денег?", "updated_at": "2026-11-20 09:00:00"}]
 
-    # набор инструментов изменился — подписи старых размышлений к нему не подходят: история открывается без них
+    # набор инструментов изменился — подписи старых размышлений к нему не подходят:
+    # беседа продолжается с того, что видно на экране (вопросы и ответы текстом)
     monkeypatch.setattr(ai, "TOOLS", ai.TOOLS[::-1])   # порядок инструментов не в счёт
-    assert chats.load(conn, cid)["history"] == restored
+    assert chats.load(conn, cid, claude)["history"] == restored
     monkeypatch.setattr(ai, "TOOLS", ai.TOOLS[:-1])
-    kinds = [b["type"] for m in chats.load(conn, cid)["history"] if m["role"] == "assistant" for b in m["content"]]
-    assert kinds == ["tool_use", "text", "text"]
+    texts = ["Сколько у меня денег?", "Ответ 2", "А сегодня?", "Ответ 3"]
+    assert chats.load(conn, cid, claude)["history"] == [
+        {"role": role, "content": text} for role, text in zip(["user", "assistant"] * 2, texts)]
+    monkeypatch.undo()
+
+    # в Настройках выбран Gemini — та же беседа продолжается в его формате
+    gemini = GeminiProvider(client=None)
+    assert chats.load(conn, cid, gemini)["history"] == [
+        {"role": role, "parts": [{"text": text}]} for role, text in zip(["user", "model"] * 2, texts)]
 
     # хранятся только последние KEEP диалогов; название — начало первого вопроса одной строкой
     for n in range(chats.KEEP + 1):
-        chats.save(conn, None, system="s", history=[], now=datetime(2026, 11, 21, 10, n),
+        chats.save(conn, None, provider="claude", system="s", history=[], now=datetime(2026, 11, 21, 10, n),
                    display=[{"role": "user", "text": f"  вопрос\n{n} " + "х" * 80}])
     newest = chats.recent(conn)
-    assert len(newest) == chats.KEEP and chats.load(conn, cid) is None
+    assert len(newest) == chats.KEEP and chats.load(conn, cid, claude) is None
     top = newest[0]
     assert top["title"].startswith(f"вопрос {chats.KEEP} ххх") and top["title"].endswith("…")
     assert len(top["title"]) == chats.TITLE_LEN
     # диалог удалили (например, в другой вкладке), а открытая вкладка его сохраняет — он создаётся заново,
     # под новым номером: старый номер не переиспользуется
     chats.delete(conn, top["id"])
-    assert chats.load(conn, top["id"]) is None
-    again = chats.save(conn, top["id"], system="s", history=[], display=[{"role": "user", "text": "снова"}])
-    assert again > top["id"] and chats.load(conn, again)["title"] == "снова"
+    assert chats.load(conn, top["id"], claude) is None
+    again = chats.save(conn, top["id"], provider="claude", system="s", history=[],
+                       display=[{"role": "user", "text": "снова"}])
+    assert again > top["id"] and chats.load(conn, again, claude)["title"] == "снова"
 
 
 def test_launcher_app_window_and_icon(tmp_path):
@@ -992,19 +1008,127 @@ def memory_keyring():
     Memory.store.clear()
 
 
-def test_new_anthropic_key_is_used_without_restart(tmp_path):
-    """Ключ, сохранённый в Настройках, работает сразу; без ключа AI недоступен с понятным сообщением."""
-    from budget import ai
+def test_ai_provider_choice_and_key_without_restart(tmp_path):
+    """Провайдер ИИ выбирается в Настройках (по умолчанию бесплатный Gemini); ключ и выбор работают сразу,
+    без ключа ИИ недоступен с понятным сообщением."""
+    from budget import ai, db
+    from budget.ai_providers import ClaudeProvider, GeminiProvider
     services = Services(keys=MemoryKeyStore(), db_path=tmp_path / "t.db")
-    with pytest.raises(ai.AIUnavailable):
-        services.claude()
+    with pytest.raises(ai.AIUnavailable, match="Gemini"):
+        services.ai()
+    services.keys.set("gemini_api_key", "g-key")
+    assert isinstance(services.ai(), GeminiProvider)
+
+    with db.session(services.db_path) as conn:
+        db.set_setting(conn, "ai_provider", "claude")
+    with pytest.raises(ai.AIUnavailable, match="Anthropic"):
+        services.ai()
     services.keys.set("anthropic_api_key", "test-key-1 ")
-    assert services.claude().api_key == "test-key-1"
+    assert services.ai().client.api_key == "test-key-1"
     services.keys.set("anthropic_api_key", "test-key-2")
-    assert services.claude().api_key == "test-key-2"
-    services.keys.delete("anthropic_api_key")
-    with pytest.raises(ai.AIUnavailable):
-        services.claude()
+    assert services.ai().client.api_key == "test-key-2"
+    assert isinstance(services.ai(), ClaudeProvider)
+
+
+def test_gemini_turn_with_tools(conn):
+    """Gemini: тот же ход беседы через адаптер — текст потоком, инструмент из общей таблицы,
+    история в формате Gemini, её можно сохранить в JSON и отправить обратно."""
+    import json
+    from types import SimpleNamespace as NS
+
+    from google.genai import types
+
+    from budget import ai
+    from budget.ai_providers import GeminiProvider
+
+    def chunk(*parts, finish=None):
+        return types.GenerateContentResponse(candidates=[types.Candidate(
+            content=types.Content(role="model", parts=list(parts)), finish_reason=finish)])
+
+    sent = []
+
+    class Models:
+        def generate_content_stream(self, model, contents, config):
+            sent.append(json.dumps(contents, ensure_ascii=False))   # история — обычные словари
+            assert model == GeminiProvider.MODEL and config.automatic_function_calling.disable
+            assert [f.name for f in config.tools[0].function_declarations] == [t["name"] for t in ai.TOOLS]
+            if len(sent) == 1:   # реплика и вызов инструмента с подписью размышлений
+                return iter([chunk(types.Part(text="Сейчас посмотрю.")),
+                             chunk(types.Part(function_call=types.FunctionCall(id="c1", name="get_net_worth", args={}),
+                                              thought_signature=b"\x01sig"), finish="STOP")])
+            return iter([chunk(types.Part(text="Капитал ")), chunk(types.Part(text="1 000 ₸"), finish="STOP")])
+
+    gemini = GeminiProvider(NS(models=Models()))
+    history = [ai.user_message(gemini, "Сколько у меня денег?")]
+    seen, tools = [], []
+    answer = gemini.run_turn(history, "system", on_tool=lambda name, args: tools.append(name), on_text=seen.append)
+    assert answer == "Капитал 1 000 ₸"
+    assert seen == [None, "Сейчас посмотрю.", None, "Капитал ", "1 000 ₸"]
+    assert tools == ["get_net_worth"]
+    assert [m["role"] for m in history] == ["user", "model", "user", "model"]
+    call, result = history[1]["parts"][1], history[2]["parts"][0]["function_response"]
+    assert call["function_call"]["name"] == "get_net_worth" and call["thought_signature"]   # подпись на месте
+    assert result["id"] == "c1" and "total_kzt" in json.loads(result["response"]["result"])
+    assert json.loads(sent[1])[:2] == json.loads(json.dumps(history[:2], ensure_ascii=False))
+
+
+def test_gemini_errors_and_refusal():
+    """Ошибки SDK Google переводятся в сообщения приложения; заблокированный ответ — отказ, ход убирается."""
+    from types import SimpleNamespace as NS
+
+    from google.genai import errors, types
+
+    from budget import ai
+    from budget.ai_providers import GeminiProvider
+
+    def failing(code, message):
+        def stream(**_):
+            raise errors.ClientError(code, {"error": {"code": code, "message": message, "status": "X"}})
+        return GeminiProvider(NS(models=NS(generate_content_stream=stream)))
+
+    history = [{"role": "user", "parts": [{"text": "вопрос"}]}]
+    with pytest.raises(ai.AIUnavailable, match="Лимит бесплатного тарифа"):
+        failing(429, "Resource exhausted").run_turn(history, "system")
+    with pytest.raises(ai.AIUnavailable, match="Ключ Gemini не подошёл"):
+        failing(400, "API key not valid. Please pass a valid API key.").run_turn(history, "system")
+
+    blocked = types.GenerateContentResponse(candidates=[types.Candidate(finish_reason="SAFETY")])
+    gemini = GeminiProvider(NS(models=NS(generate_content_stream=lambda **_: iter([blocked]))))
+    old = [{"role": "user", "parts": [{"text": "старый"}]}, {"role": "model", "parts": [{"text": "ответ"}]}]
+    history = [*old, {"role": "user", "parts": [{"text": "вопрос"}]}]
+    with pytest.raises(ai.AIRefusal):
+        gemini.run_turn(history, "system")
+    assert history == old
+
+
+def test_categorize_with_any_provider(conn):
+    """Разметка не зависит от провайдера: что вернул ИИ, проверяется и записывается одинаково."""
+    from types import SimpleNamespace as NS
+
+    from budget import ai
+    from budget.ai import CategorizationResult, MerchantCategory
+    from budget.ai_providers import GeminiProvider
+    from budget.demo import build
+    from budget.repositories import TransactionRepository
+
+    build(conn, today=date(2026, 12, 17))   # в демо-базе правила не знают нескольких магазинов
+    merchants = [r["merchant"] for r in TransactionRepository(conn).merchants_for_ai(150)]
+    assert merchants
+    prompts = []
+
+    def generate_content(model, contents, config):
+        prompts.append(contents)
+        assert config.response_mime_type == "application/json"
+        items = [MerchantCategory(merchant=m, kind="expense", category="Нет такой категории") for m in merchants]
+        items.append(MerchantCategory(merchant="Чужой мерчант", kind="expense", category="Продукты"))
+        return NS(text=CategorizationResult(items=items).model_dump_json())
+
+    gemini = GeminiProvider(NS(models=NS(generate_content=generate_content)))
+    assert ai.categorize_merchants(conn, gemini) == len(merchants)   # чужой мерчант не записан
+    assert all(m in prompts[0] for m in merchants)
+    assert TransactionRepository(conn).merchants_for_ai(150) == []
+    cats = {r["category"] for r in conn.execute("SELECT category FROM transactions WHERE category_source = 'ai'")}
+    assert cats == {"Другое"}   # категория не из списка заменена на «Другое»
 
 
 def test_keyring_store_and_production_services(memory_keyring, monkeypatch, tmp_path):

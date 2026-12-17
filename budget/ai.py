@@ -1,10 +1,11 @@
-"""Claude в приложении: категоризация мерчантов и чат-аналитик.
+"""ИИ в приложении: категоризация мерчантов и чат-аналитик. Что спросить и какие инструменты дать.
 
-Принципы:
-- считает код, Claude объясняет: у аналитика есть только инструменты на чтение;
-- в Claude уходят названия мерчантов, суммы и категории — без номеров счетов, ИИН и ФИО из шапки выписок;
-- история чата только дописывается (append-only), её нельзя править задним числом — так требует API
-  для сохранения «мыслей» модели между ходами и так лучше работает кеш промпта;
+Как спросить конкретную модель, решает провайдер (budget/ai_providers.py: Claude или Gemini) — этот модуль
+от SDK не зависит. Принципы:
+- считает код, модель объясняет: у аналитика есть только инструменты на чтение;
+- в модель уходят названия мерчантов, суммы и категории — без номеров счетов, ИИН и ФИО из шапки выписок;
+- история чата только дописывается (append-only), её нельзя править задним числом — так требуют API
+  для сохранения «мыслей» модели между ходами;
 - в истории лежат обычные словари, а не объекты SDK: её можно сохранить (budget/chats.py) и после перезапуска
   отправить в API байт в байт той же.
 """
@@ -12,9 +13,8 @@ from __future__ import annotations
 
 import json
 from datetime import date
-from typing import Callable
+from typing import TYPE_CHECKING, Callable
 
-import anthropic
 from pydantic import BaseModel
 
 from . import analytics
@@ -23,27 +23,17 @@ from .categorize import (
 )
 from .db import session
 from .repositories import TransactionRepository
-from .secrets import KeyStore
 
-MODEL = "claude-opus-5-5"
-# Если классификаторы безопасности по ошибке отклонят запрос, API сам повторит его на запасной модели.
-BETAS = ["server-side-fallback-2026-07-01"]
-FALLBACKS = "default"
+if TYPE_CHECKING:
+    from .ai_providers import AIProvider
 
 
 class AIUnavailable(RuntimeError):
-    pass
+    """ИИ сейчас не ответит: нет ключа, ключ не подошёл, лимит, нет связи. Текст — для пользователя."""
 
 
 class AIRefusal(RuntimeError):
-    pass
-
-
-def get_client(keys: KeyStore) -> anthropic.Anthropic:
-    key = keys.get("anthropic_api_key")
-    if not key:
-        raise AIUnavailable("Нет ключа Anthropic — добавь его на странице «Настройки».")
-    return anthropic.Anthropic(api_key=key)
+    """Модель отказалась отвечать на запрос."""
 
 
 # --- Категоризация ---------------------------------------------------------------
@@ -58,16 +48,13 @@ class CategorizationResult(BaseModel):
     items: list[MerchantCategory]
 
 
-def categorize_with_claude(conn, client: anthropic.Anthropic, limit: int = 150) -> int:
-    """Разметить мерчантов без категории. Каждый мерчант размечается один раз — дальше работает правило."""
-    rows = TransactionRepository(conn).merchants_for_ai(limit)  # без входящих переводов от людей
-    if not rows:
-        return 0
+def categorization_prompt(rows: list) -> str:
+    """Задание на разметку: список мерчантов и допустимые категории."""
     lines = "\n".join(
         f"- {r['merchant']} | операция: {r['op_type']} | {'списание' if r['outgoing'] else 'зачисление'} | {r['n']} шт."
         for r in rows
     )
-    prompt = f"""Разметь операции из банковских выписок (Казахстан) по категориям.
+    return f"""Разметь операции из банковских выписок (Казахстан) по категориям.
 
 Для каждого мерчанта верни kind и category:
 - kind "expense" (расход) — категория из: {", ".join(EXPENSE_CATEGORIES)}
@@ -80,23 +67,19 @@ Wolt, Glovo — доставка еды; Onay — транспорт; «Попо
 
 Мерчанты:
 {lines}"""
-    resp = client.beta.messages.parse(
-        model=MODEL,
-        max_tokens=16000,
-        betas=BETAS,
-        fallbacks=FALLBACKS,
-        output_config={"effort": "low"},
-        output_format=CategorizationResult,
-        messages=[{"role": "user", "content": prompt}],
-    )
-    if resp.stop_reason == "refusal":
-        raise AIRefusal("Claude не стал размечать операции")
+
+
+def categorize_merchants(conn, provider: AIProvider, limit: int = 150) -> int:
+    """Разметить мерчантов без категории. Каждый мерчант размечается один раз — дальше работает правило."""
+    rows = TransactionRepository(conn).merchants_for_ai(limit)  # без входящих переводов от людей
+    if not rows:
+        return 0
     allowed = {
         "expense": set(EXPENSE_CATEGORIES), "income": set(INCOME_CATEGORIES), "invest": set(INVEST_CATEGORIES),
     }
     known = {r["merchant"] for r in rows}
     done = 0
-    for item in resp.parsed_output.items:
+    for item in provider.categorize(categorization_prompt(rows)):
         if item.merchant not in known:
             continue
         kind = item.kind if item.kind in allowed else "expense"
@@ -273,94 +256,25 @@ def build_system(today: date | None = None) -> str:
 - Беседу можно продолжить в другой день: тогда перед вопросом будет пометка приложения с новой датой — ориентируйся на неё."""
 
 
-def user_message(text: str, today: date | None = None, last_day: date | None = None) -> dict:
-    """Вопрос пользователя в виде сообщения для истории.
+def user_message(provider: AIProvider, text: str, today: date | None = None, last_day: date | None = None) -> dict:
+    """Вопрос пользователя в виде сообщения для истории (в формате API провайдера).
 
     Если беседа продолжается в другой день, перед вопросом ставится пометка с сегодняшней датой:
     системный промпт (в нём дата начала беседы) задним числом менять нельзя, историю — тоже, можно только дописывать.
     """
     today = today or date.today()
     if last_day is None or last_day == today:
-        return {"role": "user", "content": text}
+        return provider.message("user", [text])
     note = (f"[Пометка приложения, не от пользователя: сегодня {today:%d.%m.%Y}, беседа продолжается после перерыва — "
             f"прошлый ответ был {last_day:%d.%m.%Y}. Данные в прежних ответах инструментов могли устареть: "
             "если нужны актуальные цифры, запроси их заново.]")
-    return {"role": "user", "content": [{"type": "text", "text": note}, {"type": "text", "text": text}]}
+    return provider.message("user", [note, text])
 
 
-def _plain(block) -> dict:
-    """Блок ответа модели → обычный словарь, в том же виде, в каком SDK сам отправил бы его обратно в API
-    (только поля, пришедшие от API, под их именами). Блоки размышлений с подписью остаются нетронутыми."""
-    if isinstance(block, BaseModel):
-        return block.model_dump(mode="json", by_alias=True, exclude_unset=True,
-                                exclude=getattr(block, "__api_exclude__", None), warnings=False)
-    return block
-
-
-def _request(client: anthropic.Anthropic, history: list, system: str, on_text: Callable[[str | None], None] | None):
-    """Один запрос к модели. С on_text ответ стримится: текст отдаётся по мере генерации,
-    а готовое сообщение собирает SDK (get_final_message) — дальше оно обрабатывается так же, как без стрима.
-
-    Инструменты остаются strict и без eager_input_streaming: их входы — пара коротких полей,
-    а проверка входов по схеме на стороне API здесь важнее, чем их потоковая передача.
-    """
-    params = dict(
-        model=MODEL,
-        max_tokens=16000,
-        system=system,
-        tools=TOOLS,
-        messages=history,
-        betas=BETAS,
-        fallbacks=FALLBACKS,
-        output_config={"effort": "medium"},
-        cache_control={"type": "ephemeral"},
-    )
-    if on_text is None:
-        return client.beta.messages.create(**params)
-    with client.beta.messages.stream(**params) as stream:
-        for delta in stream.text_stream:
-            on_text(delta)
-        return stream.get_final_message()
-
-
-def run_turn(history: list, system: str, client: anthropic.Anthropic,
-             on_tool: Callable[[str, dict], None] | None = None,
-             max_rounds: int = 12, on_text: Callable[[str | None], None] | None = None) -> str:
-    """Один ход беседы. history дописывается на месте (append-only). Возвращает текст ответа.
-
-    on_text включает стриминг: on_text(кусок) — очередная часть текста, on_text(None) — начался новый запрос
-    к модели, и показанный черновик надо убрать (реплика перед вызовом инструментов в ответ не входит).
-    """
-    start_len = len(history) - 1  # длина до последнего сообщения пользователя
-    for _ in range(max_rounds):
-        if on_text:
-            on_text(None)
-        resp = _request(client, history, system, on_text)
-        if resp.stop_reason == "refusal":
-            # Убираем незавершённый ход целиком (с конца истории — это не ломает предыдущие ходы)
-            del history[start_len:]
-            raise AIRefusal("Claude отказался отвечать на этот запрос. Попробуй переформулировать.")
-        tool_uses = [b for b in resp.content if b.type == "tool_use"]
-        if resp.stop_reason == "max_tokens" and tool_uses:
-            # Вызов инструмента оборвался на лимите длины: выполнять его нельзя, а без результата история
-            # стала бы невалидной — убираем незавершённый ход, как при отказе
-            del history[start_len:]
-            raise AIUnavailable("Ответ не поместился в лимит длины — попробуй задать вопрос конкретнее.")
-        history.append({"role": "assistant", "content": [_plain(b) for b in resp.content]})
-        if resp.stop_reason == "pause_turn":
-            continue
-        if not tool_uses:
-            return "\n\n".join(b.text for b in resp.content if b.type == "text").strip()
-        results = []
-        for tu in tool_uses:
-            if on_tool:
-                on_tool(tu.name, tu.input)
-            try:
-                out = DISPATCH[tu.name](tu.input or {})
-                results.append({"type": "tool_result", "tool_use_id": tu.id,
-                                "content": json.dumps(out, ensure_ascii=False, default=str)})
-            except Exception as e:
-                results.append({"type": "tool_result", "tool_use_id": tu.id,
-                                "content": f"Ошибка: {e}", "is_error": True})
-        history.append({"role": "user", "content": results})
-    return "Анализ занял слишком много шагов — попробуй задать вопрос конкретнее."
+def call_tool(name: str, args: dict | None) -> tuple[str, bool]:
+    """Выполнить инструмент, который запросила модель: (результат в JSON или текст ошибки, была ли ошибка).
+    Общий для всех провайдеров: инструменты — команды из таблицы DISPATCH, кто их вызвал, не важно."""
+    try:
+        return json.dumps(DISPATCH[name](args or {}), ensure_ascii=False, default=str), False
+    except Exception as e:
+        return f"Ошибка: {e}", True

@@ -2,7 +2,6 @@ import sqlite3
 import time
 from datetime import date, datetime, timedelta
 
-import anthropic
 import streamlit as st
 
 from budget import ai, chats, db
@@ -22,9 +21,12 @@ TYPING = '<div class="ai-typing"><i></i><i></i><i></i></div>'
 SHOWN = 5   # столько недавних диалогов видно сразу, остальные — под «Ещё»
 
 ss = st.session_state
-key_ok = services().keys.is_set("anthropic_api_key")
 c = conn()
 today = date.today()
+try:
+    provider = services().ai()    # Gemini или Claude — как выбрано в Настройках
+except ai.AIUnavailable as e:
+    provider, no_ai = None, str(e)
 
 
 def open_chat(chat: dict | None = None) -> None:
@@ -34,12 +36,13 @@ def open_chat(chat: dict | None = None) -> None:
     ss.ai_display = chat["display"] if chat else []     # что показываем на экране
     ss.ai_system = chat["system"] if chat else None
     ss.ai_day = chat["day"] if chat else None           # день последнего ответа: тогда модель знала дату
+    ss.ai_provider = chat["provider"] if chat else None  # в формате какого провайдера история
 
 
 def pick_chat(chat_id: int) -> None:
     """Строка «Недавних диалогов»: колбэк срабатывает до перезапуска страницы, пустой экран уже не рисуется."""
     with db.session(services().db_path) as s:
-        open_chat(chats.load(s, chat_id))
+        open_chat(chats.load(s, chat_id, services().ai()))
 
 
 def ask(text: str) -> None:
@@ -89,12 +92,16 @@ def chat_row(chat: dict) -> None:
 if "ai_history" not in ss:
     # Новая вкладка или перезапуск сервера: открытый диалог возвращается по номеру из адреса
     cid = st.query_params.get("chat", "")
-    open_chat(chats.load(c, int(cid)) if cid.isascii() and cid.isdigit() and len(cid) < 10 else None)
+    ok_id = provider and cid.isascii() and cid.isdigit() and len(cid) < 10
+    open_chat(chats.load(c, int(cid), provider) if ok_id else None)
+if provider and ss.ai_provider != provider.name:
+    # Новая беседа или в Настройках выбрали другой провайдер посреди беседы: продолжаем с того, что видно на экране
+    ss.ai_history, ss.ai_provider = chats.from_display(ss.ai_display, provider), provider.name
 sync_url()
 
 # Поле ввода закреплено внизу страницы, где бы его ни вызвали. Вызываем до шапки: от того, есть ли вопрос,
 # зависит она и то, рисовать ли пустой экран
-prompt = (st.chat_input("Спроси про свои деньги…") or ss.pop("ai_pending", None)) if key_ok else None
+prompt = (st.chat_input("Спроси про свои деньги…") or ss.pop("ai_pending", None)) if provider else None
 has_chat = bool(ss.ai_display) or bool(prompt)
 
 
@@ -102,8 +109,8 @@ head, reset = st.columns([3, 1], vertical_alignment="bottom")
 head.title("AI-аналитик")
 if has_chat:
     reset.button("Новый диалог", width="stretch", icon=":material/refresh:", on_click=open_chat)
-if not key_ok:
-    st.info("Добавь ключ Anthropic на странице «Настройки». Ключ создаётся на platform.claude.com/settings/keys.")
+if not provider:
+    st.info(no_ai)
     st.stop()
 
 prev_month = (today.replace(day=1) - timedelta(days=1))
@@ -129,7 +136,7 @@ else:
     # Пустой экран: приветствие и три готовых вопроса карточками
     st.html(f'<div class="ai-hello"><div class="mark">{icon("insights")}</div>'
             "<h2>Спроси про свои деньги</h2>"
-            "<p>Считает код, Claude объясняет: все цифры берутся из твоих данных.</p></div>")
+            f"<p>Считает код, {provider.title} объясняет: все цифры берутся из твоих данных.</p></div>")
     for n, (col, (ic, title, about, text)) in enumerate(zip(st.columns(3), QUICK)):
         with col, st.container(border=True, key=f"card_ai_q{n}"):
             st.html(f'<div class="ai-q">{icon(ic)}<span>{title}</span></div><div class="ai-q-text">{about}</div>')
@@ -151,9 +158,9 @@ if uncat:
     col1, col2 = st.columns([3, 1], vertical_alignment="center")
     col1.caption(f"Мерчантов без категории: {uncat} — анализ расходов будет точнее после разметки.")
     if col2.button("Разметить", width="stretch"):
-        with st.spinner("Claude размечает…"):
+        with st.spinner(f"{provider.title} размечает…"):
             try:
-                st.success(f"Размечено: {ai.categorize_with_claude(c, services().claude())}")
+                st.success(f"Размечено: {ai.categorize_merchants(c, provider)}")
             except Exception as e:
                 st.error(str(e))
 
@@ -171,7 +178,7 @@ if prompt:
     with st.chat_message("user"):
         st.markdown(prompt)
     n_before = len(ss.ai_history)
-    ss.ai_history.append(ai.user_message(prompt, today, ss.ai_day))
+    ss.ai_history.append(ai.user_message(provider, prompt, today, ss.ai_day))
     used: list[str] = []
     ok = False
     with st.chat_message("assistant", avatar=AVATAR):
@@ -202,7 +209,7 @@ if prompt:
                 body.markdown("".join(draft) + " ▌")
 
         try:
-            answer = ai.run_turn(ss.ai_history, ss.ai_system, services().claude(), on_tool=on_tool, on_text=on_text)
+            answer = provider.run_turn(ss.ai_history, ss.ai_system, on_tool=on_tool, on_text=on_text)
             ok = True
             status.update(label="Готово", state="complete")
             tools = list(dict.fromkeys(used))
@@ -213,21 +220,9 @@ if prompt:
         except ai.AIRefusal as e:
             status.update(label="Отказ", state="error")
             st.warning(str(e))
-        except ai.AIUnavailable as e:
+        except ai.AIUnavailable as e:   # ключ, лимит, связь: провайдер уже перевёл ошибку SDK в понятный текст
             status.update(label="Не получилось", state="error")
             st.warning(str(e))
-        except anthropic.AuthenticationError:
-            status.update(label="Ошибка", state="error")
-            st.error("Ключ Anthropic не подошёл — проверь его в Настройках.")
-        except anthropic.RateLimitError:
-            status.update(label="Ошибка", state="error")
-            st.error("Слишком много запросов к Claude — подожди минуту.")
-        except anthropic.APIConnectionError:
-            status.update(label="Ошибка", state="error")
-            st.error("Нет связи с API Anthropic.")
-        except anthropic.APIStatusError as e:
-            status.update(label="Ошибка", state="error")
-            st.error(f"Ошибка API ({e.status_code}): {e.message}")
         finally:
             if not ok:
                 # Незавершённый ход убираем с конца целиком: история остаётся валидной, прошлые ходы не трогаем
@@ -237,12 +232,13 @@ if prompt:
     if ok:
         # Сохраняем после каждого завершённого хода: диалог переживёт перезапуск и появится в «Недавних»
         try:
-            ss.ai_id = chats.save(c, ss.ai_id, system=ss.ai_system, history=ss.ai_history, display=ss.ai_display)
+            ss.ai_id = chats.save(c, ss.ai_id, provider=provider.name, system=ss.ai_system,
+                                  history=ss.ai_history, display=ss.ai_display)
             c.commit()
         except sqlite3.Error as e:
             st.warning(f"Диалог не сохранился в базе: {e}")
         ss.ai_day = today
         sync_url()
 
-st.caption("Claude видит только то, что возвращают инструменты: суммы, категории, названия мерчантов и остатки. "
+st.caption(f"{provider.title} видит только то, что возвращают инструменты: суммы, категории, названия мерчантов и остатки. "
            "Номеров счетов, ИИН и ФИО из выписок у него нет.")

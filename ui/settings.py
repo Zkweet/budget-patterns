@@ -1,7 +1,6 @@
-import anthropic
 import streamlit as st
 
-from budget import ai, secrets
+from budget import ai, ai_providers, secrets
 from budget.connectors import csfloat
 from budget.connectors.binance import DEFAULT_BASE, Binance
 from budget.db import DB_PATH, get_setting, set_setting
@@ -15,12 +14,31 @@ st.subheader("Оформление")
 st.caption("Тема переключается в меню **⋮** справа вверху: **System** — как в Windows, **Light** — светлая, "
            "**Dark** — тёмная. Выбор запоминается в этом браузере.")
 
+# --- ИИ ------------------------------------------------------------------------
+st.subheader("ИИ")
+CHOICES = list(ai_providers.PROVIDERS)
+
+
+def save_provider() -> None:
+    set_setting(c, "ai_provider", st.session_state.ai_provider_choice)
+    c.commit()
+
+
+st.radio("Кто размечает операции и отвечает в AI-аналитике", CHOICES,
+         format_func=lambda name: f"{ai_providers.PROVIDERS[name].title} — {ai_providers.PROVIDERS[name].about}",
+         index=CHOICES.index(get_setting(c, "ai_provider", ai_providers.DEFAULT)),
+         key="ai_provider_choice", on_change=save_provider,
+         help="Для каждого нужен свой ключ ниже. Начатый диалог можно продолжить и с другим: "
+              "модель получит вопросы и ответы, которые видны на экране.")
+
 # --- Ключи ---------------------------------------------------------------------
 st.subheader("Ключи API")
 st.caption("Ключи хранятся в Диспетчере учётных данных Windows (раздел «Учётные данные Windows», "
            "запись budget-app), не в файлах проекта. После сохранения ключ здесь больше не показывается.")
 
 HELP = {
+    "gemini_api_key": "aistudio.google.com → Get API key → Create API key. Бесплатно, но с лимитом запросов в минуту "
+                      "и в день; на бесплатном тарифе Google может использовать запросы для улучшения своих моделей.",
     "anthropic_api_key": "platform.claude.com/settings/keys → Create key. Баланс: пополнение в Settings → Billing или API-кредиты подписки Max (привязываются в claude.ai → Настройки → Оплата).",
     "binance_api_key": "Binance → Профиль → Управление API → Создать API (тип System generated). "
                        "Оставь только «Включить чтение». Торговлю и вывод НЕ включай.",
@@ -64,14 +82,11 @@ with st.form("sources"):
 # --- Проверка подключений ------------------------------------------------------
 st.subheader("Проверить подключения")
 p1, p2, p3 = st.columns(3)
-if p1.button("Anthropic", width="stretch"):
+if p1.button("ИИ", width="stretch", help="Проверяет ключ провайдера, выбранного выше"):
     try:
-        model = services().claude().models.retrieve(ai.MODEL)  # бесплатный запрос: только проверяет ключ
-        st.success(f"Ключ работает, модель {model.display_name} доступна")
+        st.success(f"Ключ работает, модель {services().ai().check()} доступна")
     except ai.AIUnavailable as e:
         st.warning(str(e))
-    except anthropic.APIError as e:
-        st.error(f"Ошибка: {e}")
 if p2.button("Binance", width="stretch"):
     k, s = keys.get("binance_api_key"), keys.get("binance_api_secret")
     if not (k and s):

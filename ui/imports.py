@@ -83,13 +83,16 @@ if files and st.button("Загрузить", type="primary", icon=":material/upl
 uncat = TransactionRepository(c).count_merchants_for_ai()
 if uncat:
     st.divider()
-    st.markdown(f"**Мерчантов без категории: {uncat}.** Claude разметит их один раз, дальше правило применяется само.")
-    if not services().keys.is_set("anthropic_api_key"):
-        st.caption("Добавь ключ Anthropic в Настройках, чтобы включить разметку.")
-    elif st.button("Разметить с Claude", icon=":material/auto_awesome:"):
-        with st.spinner("Claude размечает…"):
+    st.markdown(f"**Мерчантов без категории: {uncat}.** ИИ разметит их один раз, дальше правило применяется само.")
+    try:
+        provider = services().ai()
+    except ai.AIUnavailable as e:
+        provider = None
+        st.caption(f"{e} Без ключа разметка выключена.")
+    if provider and st.button(f"Разметить с {provider.title}", icon=":material/auto_awesome:"):
+        with st.spinner(f"{provider.title} размечает…"):
             try:
-                n = ai.categorize_with_claude(c, services().claude())
+                n = ai.categorize_merchants(c, provider)
                 st.success(f"Размечено мерчантов: {n}. Проверить и поправить можно в «Операциях».")
             except Exception as e:
                 st.error(f"Не получилось: {e}")

@@ -1,5 +1,5 @@
 """Категории операций: системные правила → твои правила по мерчанту → встроенные ключевые слова.
-Что не распознано, отдаётся Claude (budget.ai.categorize_with_claude)."""
+Что не распознано, отдаётся ИИ (budget.ai.categorize_merchants: Claude или Gemini)."""
 from __future__ import annotations
 
 import re

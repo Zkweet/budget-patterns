@@ -53,7 +53,7 @@ if groups:
 after = dump()
 print("same data after save:", before == after, after)
 
-# «Проверить подключения → Anthropic» без ключа: предупреждение, без сетевого запроса
+# «Проверить подключения → ИИ» без ключа: предупреждение, без сетевого запроса
 at = AppTest.from_file(str(Path("ui/settings.py").resolve()), default_timeout=60).run()
-[b for b in at.button if b.label == "Anthropic"][0].click().run()
+[b for b in at.button if b.label == "ИИ"][0].click().run()
 print("settings check without key:", "OK" if not at.exception else "ERR", [w.value for w in at.warning])

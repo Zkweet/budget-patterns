@@ -1,7 +1,7 @@
 """Ключи API хранятся в Диспетчере учётных данных Windows (через keyring), не в файлах.
 
 Хранилище ключей передаётся тем, кому оно нужно (внедрение зависимостей): источникам синхронизации,
-клиенту Claude, страницам. Настоящее хранилище — KeyringStore, в тестах — MemoryKeyStore.
+провайдеру ИИ, страницам. Настоящее хранилище — KeyringStore, в тестах — MemoryKeyStore.
 Кто какое хранилище получит, решается в одном месте: budget/services.py.
 """
 from __future__ import annotations
@@ -14,6 +14,7 @@ from keyring.errors import PasswordDeleteError
 SERVICE = "budget-app"
 
 KEYS = {
+    "gemini_api_key": "Gemini API key (Google AI Studio)",
     "anthropic_api_key": "Anthropic API key",
     "binance_api_key": "Binance API key (только чтение)",
     "binance_api_secret": "Binance API secret",
