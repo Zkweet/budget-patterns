@@ -20,6 +20,8 @@ SUMMARY = re.compile(
 class KaspiParser(StatementParser):
     name = "Kaspi"
     bank = "kaspi"
+    bank_name = "Kaspi"
+    markers = ("Kaspi Bank", "Kaspi Gold", "CASPKZKA")
     date_pattern = DATE
     period_pattern = rf"за период с ({DATE}) по ({DATE})"
 

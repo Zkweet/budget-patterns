@@ -12,16 +12,16 @@ DATE = r"\d{2}\.\d{2}\.\d{2}"
 AMOUNT = r"([+-]?)\s*([\d\s ]+,\d{2})"
 
 
-def is_deposit(text_head: str) -> bool:
-    h = text_head.lower()
-    return ("deposit" in h and "statement" in h) or "по kaspi депозит" in h or "выписка по депозиту" in h
-
-
 class KaspiDepositParser(StatementParser):
     name = "Kaspi Депозит"
     bank = "kaspi"
+    bank_name = "Kaspi"
     date_pattern = DATE
     period_pattern = rf"(?:from|с)\s+({DATE})\s+(?:to|по)\s+({DATE})"
+
+    def recognizes(self, head):
+        h = head.lower()
+        return ("deposit" in h and "statement" in h) or "по kaspi депозит" in h or "выписка по депозиту" in h
 
     def find_accounts(self, text, rows, period_from, period_to):
         acc = re.search(r"(?:Account number|Номер сч[её]та):\s*(KZ[0-9A-Z]+)", text)

@@ -15,6 +15,8 @@ BAL = re.compile(rf"(-?[\d\s ]+,\d{{2}})\s*{CCY}")
 class HalykParser(StatementParser):
     name = "Halyk"
     bank = "halyk"
+    bank_name = "Halyk"
+    markers = ("HSBKKZKX", "Народный Банк", "halykbank")
     date_pattern = DATE
     period_pattern = rf"Период выписки:\s*с\s*({DATE})\s*по\s*({DATE})"
     min_cells = 9

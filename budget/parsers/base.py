@@ -66,9 +66,15 @@ class StatementParser(ABC):
 
     name: str            # для сообщений об ошибках: «Kaspi Депозит»
     bank: str            # код банка в базе: kaspi | halyk | freedom
+    bank_name: str       # название банка в интерфейсе: «Kaspi»
+    markers: tuple[str, ...] = ()   # строки, по которым банк узнаётся в шапке выписки
     date_pattern: str    # дата в таблице операций (регулярное выражение)
     period_pattern: str  # период в тексте; две группы — первый и последний день
     min_cells = 4        # строка таблицы операций короче этого — не операция
+
+    def recognizes(self, head: str) -> bool:
+        """Узнаёт ли парсер свою выписку по началу текста. Каждый банк решает сам — фабрике не нужно знать как."""
+        return any(marker in head for marker in self.markers)
 
     def parse(self, text: str, rows: list[list[str]]) -> ParsedStatement:
         """Шаблонный метод: порядок шагов не меняется, подклассы переопределяют сами шаги."""

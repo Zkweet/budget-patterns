@@ -38,9 +38,9 @@ def test_amounts_and_dates():
 
 
 def test_detect_bank():
-    assert detect("Выписка по Kaspi Gold за период") == "kaspi"
-    assert detect("БИК: HSBKKZKX") == "halyk"
-    assert detect('АО "Фридом Банк Казахстан"') == "freedom"
+    assert isinstance(detect("Выписка по Kaspi Gold за период"), KaspiParser)
+    assert isinstance(detect("БИК: HSBKKZKX"), HalykParser)
+    assert isinstance(detect('АО "Фридом Банк Казахстан"'), FreedomParser)
     with pytest.raises(UnsupportedStatement):
         detect("какой-то другой банк")
 
@@ -89,8 +89,8 @@ def test_kaspi_foreign_currency_and_summary():
 
 def test_detect_uses_header_only():
     freedom_text = 'АО "Фридом Банк Казахстан"\nБИК KSNVKZKA\n' + "x" * 500 + "\nперевод на Kaspi Gold CASPKZKA"
-    assert detect(freedom_text) == "freedom"
-    assert detect("DEPOSIT\nstatement balance for the period from 13.11.25 to 13.11.26") == "kaspi_deposit"
+    assert isinstance(detect(freedom_text), FreedomParser)
+    assert isinstance(detect("DEPOSIT\nstatement balance for the period from 13.11.25 to 13.11.26"), KaspiDepositParser)
 
 
 def test_kaspi_deposit_parse():
@@ -635,6 +635,34 @@ def parse_case(bank: str, text: str, rows: list) -> dict:
     from dataclasses import asdict
     parsers = {"kaspi": KaspiParser(), "kaspi_deposit": KaspiDepositParser(), "halyk": HalykParser(), "freedom": FreedomParser()}
     return json.loads(json.dumps(asdict(parsers[bank].parse(text, rows)), default=str, ensure_ascii=False))
+
+
+def test_new_bank_needs_no_change_in_detect(monkeypatch):
+    """Открытость/закрытость: новый банк — новый подкласс в реестре, detect() и parse_pdf() не меняются."""
+    from budget import parsers
+    from budget.parsers.base import StatementParser
+
+    class TestBankParser(StatementParser):
+        name = bank_name = "Test Bank"
+        bank = "testbank"
+        markers = ("TESTBANK",)
+        date_pattern = r"\d{2}\.\d{2}\.\d{4}"
+        period_pattern = r"с (\S+) по (\S+)"
+
+        def find_accounts(self, text, rows, period_from, period_to):
+            return []
+
+        def parse_row(self, row, accounts):
+            return None
+
+    monkeypatch.setattr(parsers, "PARSERS", parsers.PARSERS + [TestBankParser()])
+    assert isinstance(detect("TESTBANK, выписка с 01.01.2026 по 31.01.2026"), TestBankParser)
+    assert detect("TESTBANK с 01.01.2026 по 31.01.2026").parse("с 01.01.2026 по 31.01.2026", []).bank == "testbank"
+
+
+def test_bank_names_for_interface():
+    from budget.parsers import BANK_NAMES
+    assert BANK_NAMES == {"kaspi": "Kaspi", "halyk": "Halyk", "freedom": "Freedom"}
 
 
 @pytest.mark.parametrize("case", sorted(PARSER_CASES))

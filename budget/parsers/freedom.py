@@ -13,6 +13,8 @@ DATE = r"\d{2}\.\d{2}\.\d{4}"
 class FreedomParser(StatementParser):
     name = "Freedom"
     bank = "freedom"
+    bank_name = "Freedom"
+    markers = ("KSNVKZKA", "Фридом Банк", "bankffin")
     date_pattern = DATE
     period_pattern = rf"за период с ({DATE}) по ({DATE})"
     min_cells = 5

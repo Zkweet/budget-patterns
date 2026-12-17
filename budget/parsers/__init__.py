@@ -5,19 +5,26 @@ import io
 
 import pdfplumber
 
-from . import kaspi_deposit
+from .base import CheckResult, ParsedStatement, StatementParser, UnsupportedStatement, reconcile
 from .freedom import FreedomParser
 from .halyk import HalykParser
 from .kaspi import KaspiParser
 from .kaspi_deposit import KaspiDepositParser
-from .base import CheckResult, ParsedStatement, UnsupportedStatement, reconcile
 
-__all__ = ["parse_pdf", "reconcile", "ParsedStatement", "CheckResult", "UnsupportedStatement", "BANK_NAMES"]
+__all__ = ["parse_pdf", "detect", "reconcile", "ParsedStatement", "CheckResult", "UnsupportedStatement", "BANK_NAMES"]
 
-BANK_NAMES = {"kaspi": "Kaspi", "halyk": "Halyk", "freedom": "Freedom"}
+# Реестр парсеров. Новый банк — новый подкласс StatementParser и одна строка здесь; detect() не меняется.
+# Порядок важен: Депозит раньше Kaspi Gold — в шапке выписки депозита тоже встречается «Kaspi».
+PARSERS: list[StatementParser] = [KaspiDepositParser(), KaspiParser(), HalykParser(), FreedomParser()]
+
+BANK_NAMES = {parser.bank: parser.bank_name for parser in PARSERS}
 
 # Halyk печатает без пробелов между словами — уменьшенный допуск их восстанавливает
 TEXT_TOL = 1
+
+# Сколько первых символов считать шапкой. В операциях могут встречаться реквизиты других банков
+# (например, перевод на Kaspi в выписке Freedom содержит БИК Kaspi), поэтому сначала смотрим только самое начало.
+HEADER_SIZES = (400, 1500)
 
 
 def extract(data: bytes) -> tuple[str, list[list[str]]]:
@@ -30,27 +37,18 @@ def extract(data: bytes) -> tuple[str, list[list[str]]]:
     return "\n".join(texts), rows
 
 
-def detect(text: str) -> str:
-    # Смотрим только начало документа: в операциях могут встречаться реквизиты других банков
-    # (например, перевод на Kaspi в выписке Freedom содержит БИК Kaspi)
-    for size in (400, 1500):
+def detect(text: str) -> StatementParser:
+    """Фабрика: по шапке выписки выбирает и возвращает нужный парсер."""
+    for size in HEADER_SIZES:
         head = text[:size]
-        if kaspi_deposit.is_deposit(head):
-            return "kaspi_deposit"
-        if "Kaspi Bank" in head or "Kaspi Gold" in head or "CASPKZKA" in head:
-            return "kaspi"
-        if "HSBKKZKX" in head or "Народный Банк" in head or "halykbank" in head:
-            return "halyk"
-        if "KSNVKZKA" in head or "Фридом Банк" in head or "bankffin" in head:
-            return "freedom"
+        for parser in PARSERS:
+            if parser.recognizes(head):
+                return parser
     raise UnsupportedStatement("Не узнал банк. Поддерживаются выписки Kaspi Gold, Kaspi Депозит, Halyk и Freedom Super Card.")
-
-
-PARSERS = {"kaspi": KaspiParser(), "kaspi_deposit": KaspiDepositParser(), "halyk": HalykParser(), "freedom": FreedomParser()}
 
 
 def parse_pdf(data: bytes) -> ParsedStatement:
     text, rows = extract(data)
     if not text.strip():
         raise UnsupportedStatement("В PDF нет текста (скан?). Скачай выписку из приложения банка заново.")
-    return PARSERS[detect(text)].parse(text, rows)
+    return detect(text).parse(text, rows)
