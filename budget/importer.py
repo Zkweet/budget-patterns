@@ -10,6 +10,7 @@ from dataclasses import dataclass, field
 from .categorize import classify
 from .money import account_key, file_hash
 from .parsers import BANK_NAMES, CheckResult, parse_pdf, reconcile
+from .parsers.base import ParsedStatement, ParsedTxn
 from .repositories import AccountRepository, NewTransaction, StatementRepository, TransactionRepository
 from .transfers import match_internal_transfers
 
@@ -36,56 +37,87 @@ class ImportResult:
     error: str = ""
 
 
-def import_pdf(conn: sqlite3.Connection, data: bytes, filename: str) -> ImportResult:
-    statements, accounts, transactions = StatementRepository(conn), AccountRepository(conn), TransactionRepository(conn)
-    res = ImportResult(filename=filename)
-    fh = file_hash(data)
-    if statements.exists(fh):
-        res.status = "duplicate"
-        res.notes.append("Этот файл уже загружен")
-        return res
-    try:
-        st = parse_pdf(data)
-    except Exception as e:
-        res.status, res.error = "error", str(e)
-        return res
+def check_status(checks: list[CheckResult]) -> str:
+    """Итог сверки выписки: mismatch, если не сошёлся хоть один счёт; ok, если сошлись все; иначе n/a."""
+    statuses = {c.status for c in checks}
+    if "mismatch" in statuses:
+        return "mismatch"
+    return "ok" if statuses == {"ok"} else "n/a"
 
-    res.bank = BANK_NAMES.get(st.bank, st.bank)
-    res.period = f"{st.period_from:%d.%m.%Y} – {st.period_to:%d.%m.%Y}" if st.period_from else ""
-    res.checks = reconcile(st)
-    res.notes.extend(st.notes)
-    statuses = {c.status for c in res.checks}
-    overall = "mismatch" if "mismatch" in statuses else ("ok" if statuses == {"ok"} else "n/a")
 
-    acc_ids: dict[str, int] = {}
-    for a in st.accounts:
-        acc_ids[a.number] = accounts.get_or_create(account_key(a.number), st.bank, a.name, a.currency)
-        if a.closing is not None and st.period_to:
-            accounts.save_balance(acc_ids[a.number], st.period_to.isoformat(), a.closing)
-
-    statement_id = statements.add(
-        fh, st.bank, st.period_from and st.period_from.isoformat(), st.period_to and st.period_to.isoformat(),
-        overall, "; ".join(f"{c.account}: {c.note}" for c in res.checks),
-    )
-
+def dedupe_keys(account_ids: dict[str, int], transactions: list[ParsedTxn]) -> list[str]:
+    """Ключ операции: счёт, дата, сумма, описание и номер повтора. Две одинаковые покупки в один день —
+    разные операции (номер 1 и 2), а повторная загрузка той же выписки даёт те же ключи."""
     seen: Counter = Counter()
-    for t in st.transactions:
-        t.description, t.merchant = scrub(t.description), scrub(t.merchant)
-        acc_id = acc_ids[t.account_number]
-        base = f"{acc_id}|{t.date.isoformat()}|{t.amount:.2f}|{' '.join(t.description.lower().split())}"
-        seen[base] += 1  # две одинаковые покупки в один день — разные операции
-        dedupe = hashlib.sha256(f"{base}|{seen[base]}".encode()).hexdigest()
-        kind, category, source, review = classify(conn, t.op_type, t.description, t.merchant, t.amount)
-        is_new = transactions.add(NewTransaction(
-            acc_id, t.date.isoformat(), t.amount, t.currency, t.op_type, t.description, t.merchant,
-            kind, category, source if category else None, review, dedupe, statement_id,
-        ))
-        if is_new:
-            res.new += 1
-        else:
-            res.duplicates += 1
+    keys = []
+    for t in transactions:
+        base = f"{account_ids[t.account_number]}|{t.date.isoformat()}|{t.amount:.2f}|{' '.join(t.description.lower().split())}"
+        seen[base] += 1
+        keys.append(hashlib.sha256(f"{base}|{seen[base]}".encode()).hexdigest())
+    return keys
 
-    statements.set_counts(statement_id, res.new, res.duplicates)
-    res.transfers_matched = match_internal_transfers(conn)
-    conn.commit()
-    return res
+
+class StatementImporter:
+    """Facade: одна операция «загрузить выписку» поверх разбора PDF, сверки, репозиториев, категоризации и
+    поиска своих переводов. Страница «Выписки» знает только import_pdf()."""
+
+    def __init__(self, conn: sqlite3.Connection) -> None:
+        self.conn = conn
+        self.statements = StatementRepository(conn)
+        self.accounts = AccountRepository(conn)
+        self.transactions = TransactionRepository(conn)
+
+    def import_pdf(self, data: bytes, filename: str) -> ImportResult:
+        res = ImportResult(filename=filename)
+        fh = file_hash(data)
+        if self.statements.exists(fh):
+            res.status = "duplicate"
+            res.notes.append("Этот файл уже загружен")
+            return res
+        try:
+            st = parse_pdf(data)
+        except Exception as e:
+            res.status, res.error = "error", str(e)
+            return res
+
+        res.bank = BANK_NAMES.get(st.bank, st.bank)
+        res.period = f"{st.period_from:%d.%m.%Y} – {st.period_to:%d.%m.%Y}" if st.period_from else ""
+        res.checks = reconcile(st)
+        res.notes.extend(st.notes)
+
+        account_ids = self._save_accounts(st)
+        statement_id = self.statements.add(
+            fh, st.bank, st.period_from and st.period_from.isoformat(), st.period_to and st.period_to.isoformat(),
+            check_status(res.checks), "; ".join(f"{c.account}: {c.note}" for c in res.checks),
+        )
+        res.new, res.duplicates = self._save_transactions(st, account_ids, statement_id)
+        self.statements.set_counts(statement_id, res.new, res.duplicates)
+        res.transfers_matched = match_internal_transfers(self.conn)
+        self.conn.commit()
+        return res
+
+    def _save_accounts(self, st: ParsedStatement) -> dict[str, int]:
+        """Счета выписки (по хешу номера) и их остатки на конец периода → {номер счёта: id}."""
+        ids = {}
+        for a in st.accounts:
+            ids[a.number] = self.accounts.get_or_create(account_key(a.number), st.bank, a.name, a.currency)
+            if a.closing is not None and st.period_to:
+                self.accounts.save_balance(ids[a.number], st.period_to.isoformat(), a.closing)
+        return ids
+
+    def _save_transactions(self, st: ParsedStatement, account_ids: dict[str, int], statement_id: int) -> tuple[int, int]:
+        """Операции с категориями; дубли пропускаются по ключу. → (новых, дублей)."""
+        for t in st.transactions:
+            t.description, t.merchant = scrub(t.description), scrub(t.merchant)
+        new = 0
+        for t, key in zip(st.transactions, dedupe_keys(account_ids, st.transactions)):
+            kind, category, source, review = classify(self.conn, t.op_type, t.description, t.merchant, t.amount)
+            new += self.transactions.add(NewTransaction(
+                account_ids[t.account_number], t.date.isoformat(), t.amount, t.currency, t.op_type, t.description,
+                t.merchant, kind, category, source if category else None, review, key, statement_id,
+            ))
+        return new, len(st.transactions) - new
+
+
+def import_pdf(conn: sqlite3.Connection, data: bytes, filename: str) -> ImportResult:
+    return StatementImporter(conn).import_pdf(data, filename)

@@ -965,3 +965,17 @@ def test_keyring_store_and_production_services(memory_keyring, monkeypatch, tmp_
     prod = services_module.production()
     assert isinstance(prod.keys, KeyringStore) and prod.db_path == tmp_path / "prod.db"
     assert [step.name for step in prod.sync_steps()] == ["Курсы Нацбанка", "Binance", "Скины CS2", "Акции"]
+
+
+def test_dedupe_keys_match_before(monkeypatch, tmp_path):
+    """Ключи дублей те же, что в точке before: иначе повторная загрузка старых выписок дала бы дубли."""
+    from budget import importer
+    from tests import import_flow
+    import_flow.run(monkeypatch.setattr)  # подставляет синтетические выписки вместо разбора PDF
+    c = db.connect(tmp_path / "k.db")
+    for name in (b"halyk", b"kaspi"):
+        importer.import_pdf(c, name, "x.pdf")
+    keys = [r[0][:12] for r in c.execute("SELECT dedupe_key FROM transactions ORDER BY id")]
+    assert keys == ["2d72578a97b5", "f5aad6e289bd", "c71436d42751", "8feac9068b7c",  # сняты в точке before
+                    "79358afd02c8", "94226e0fc615", "45855d2fadcb"]
+    c.close()
