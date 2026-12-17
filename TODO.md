@@ -14,6 +14,7 @@ git tag step-4-repository 9704369
 git tag step-5-singleton d2191f1
 git tag step-5-di b30ed71
 git tag step-6-simplify d7bc6c5
+git tag step-7-observer STEP7
 git push origin --tags
 ```
 
