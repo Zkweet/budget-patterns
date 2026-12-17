@@ -8,20 +8,14 @@
 from __future__ import annotations
 
 import sqlite3
-import time
 from abc import ABC, abstractmethod
-from datetime import date
-from typing import Callable
-
-import requests
 
 from . import analytics, secrets
-from .connectors import csfloat, fx_nbk, quotes, steam
+from .connectors import fx_nbk, quotes
 from .connectors.binance import DEFAULT_BASE, Binance
 from .db import get_setting
 from .holdings import Holding, kzt, save_holdings, total_kzt
-
-Progress = Callable[[float, str], None]   # (доля от 0 до 1, текущий предмет)
+from .skin_pricing import CSFloatInventoryValuation, Progress, SkinValuation, SteamListingsValuation, ValuationUnavailable
 
 DUST_KZT = 1   # крипту дешевле 1 ₸ не храним
 
@@ -91,79 +85,29 @@ class BinanceSource(AssetSource):
 
 
 class SkinsSource(AssetSource):
-    """Скины CS2: инвентарь CSFloat с оценкой, а если CSFloat недоступен — Steam + цены листингов CSFloat."""
+    """Скины CS2. Как оценивать, решают стратегии: основная и запасная (если основная недоступна)."""
     name = "Скины CS2"
     asset_class = "skins"
+
+    def __init__(self, primary: SkinValuation | None = None, fallback: SkinValuation | None = None):
+        self.primary = primary or CSFloatInventoryValuation()
+        self.fallback = fallback or SteamListingsValuation()
 
     def fetch(self, conn, progress):
         api_key = secrets.get("csfloat_api_key")
         if not api_key:
             raise Skipped("пропущено: нет ключа CSFloat")
         usd = fx_nbk.rate(conn, "USD") or fx_nbk.update(conn)["USD"]
-
-        # Основной путь: CSFloat отдаёт инвентарь владельца ключа одним запросом, с оценкой каждого предмета
         try:
-            inventory = csfloat.my_inventory(api_key)
-        except (csfloat.CSFloatError, requests.RequestException) as e:
-            inventory, fallback_reason = None, str(e)
-        if inventory is not None:
-            groups: dict[str, dict] = {}
-            for it in inventory:
-                g = groups.setdefault(it["name"], {"count": 0, "cents": 0, "priced": 0, "type": it["type"]})
-                g["count"] += 1
-                if it["price_cents"] is not None:
-                    g["cents"] += it["price_cents"]
-                    g["priced"] += 1
-            holdings, unpriced = [], 0
-            for name, g in groups.items():
-                if not g["priced"]:
-                    unpriced += g["count"]
-                    continue
-                # у части предметов может не быть оценки — считаем их по средней цене остальных того же названия
-                avg = g["cents"] / g["priced"] / 100
-                holdings.append(Holding(name, g["count"], avg, "USD", avg * g["count"] * usd,
-                                        {"type": g["type"], "source": "CSFloat"}))
-            n = sum(g["count"] for g in groups.values())
-            return holdings, (f"CSFloat: предметов {n} ({len(groups)} названий), всего {kzt(total_kzt(holdings))}"
-                              + (f", без оценки: {unpriced}" if unpriced else ""))
-
-        # Запасной путь: инвентарь из Steam + минимальная цена предложения на CSFloat по каждому названию
-        steam_id = get_setting(conn, "steam_id")
-        if not steam_id:
-            raise RuntimeError(f"CSFloat не отдал инвентарь ({fallback_reason}), а SteamID для запасного пути не указан")
-        items = steam.fetch_inventory(steam_id)
-        today = date.today().isoformat()
-        http = requests.Session()
-        holdings, unpriced = [], []
-        for i, it in enumerate(items):
-            name = it["market_hash_name"]
-            if progress:
-                progress(i / max(len(items), 1), name)
-            cached = conn.execute(
-                "SELECT price_usd FROM skin_prices WHERE market_hash_name = ? AND date = ?", (name, today)
-            ).fetchone()
-            if cached:
-                price = cached["price_usd"]
-            else:
-                # Медали и монеты продать нельзя — не тратим на них запросы.
-                # Остальное спрашиваем всегда: предметы под трейд-защитой временно «не продаются», но стоят денег.
-                if any(w in it["type"] for w in ("Collectible", "Medal")):
-                    price = None
-                else:
-                    price = csfloat.lowest_price_usd(name, api_key, http)
-                    time.sleep(1.2)
-                conn.execute(
-                    "INSERT OR REPLACE INTO skin_prices(market_hash_name, date, price_usd) VALUES (?, ?, ?)",
-                    (name, today, price),
-                )
-                conn.commit()
-            if price is None:
-                unpriced.append(name)
-                continue
-            holdings.append(Holding(name, it["count"], price, "USD", price * it["count"] * usd,
-                                    {"type": it["type"], "tradable": it["tradable"], "source": "Steam + листинги CSFloat"}))
-        return holdings, (f"Steam + CSFloat (запасной путь: {fallback_reason}): с ценой {len(holdings)}, "
-                          f"без цены {len(unpriced)}, всего {kzt(total_kzt(holdings))}")
+            holdings, details = self.primary.value(conn, api_key, usd, progress)
+            return holdings, f"{self.primary.label}: {details}"
+        except ValuationUnavailable as primary_failed:
+            reason = str(primary_failed)
+        try:
+            holdings, details = self.fallback.value(conn, api_key, usd, progress)
+        except ValuationUnavailable as fallback_failed:
+            raise RuntimeError(f"{self.primary.label} не отдал инвентарь ({reason}), а {fallback_failed}") from None
+        return holdings, f"{self.fallback.label} (запасной путь: {reason}): {details}"
 
 
 class StocksSource(AssetSource):

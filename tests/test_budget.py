@@ -773,3 +773,30 @@ def test_sync_skips_sources_without_keys(conn, monkeypatch):
     results = sync.run_all(conn, only=["Binance", "Скины CS2"])
     assert results == [("Binance", True, "пропущено: нет ключа Binance"), ("Скины CS2", True, "пропущено: нет ключа CSFloat")]
 
+
+def test_skins_source_uses_injected_strategies(conn, monkeypatch):
+    """Strategy: SkinsSource не знает, как оценивать скины, — стратегии можно подменить без правки источника."""
+    from budget import secrets
+    from budget.holdings import Holding
+    from budget.skin_pricing import SkinValuation, ValuationUnavailable
+    from budget.sources import SkinsSource
+    monkeypatch.setattr(secrets, "get", lambda name: "key")
+    conn.execute("INSERT INTO fx_rates(date, currency, rate_kzt) VALUES (?, 'USD', 500)", (date.today().isoformat(),))
+
+    class Broken(SkinValuation):
+        label = "Основная"
+
+        def value(self, conn, api_key, usd, progress):
+            raise ValuationUnavailable("нет доступа")
+
+    class Fixed(SkinValuation):
+        label = "Запасная"
+
+        def value(self, conn, api_key, usd, progress):
+            return [Holding("Case", 2, 1.0, "USD", 2 * usd)], "1 позиция"
+
+    assert SkinsSource(Fixed(), Broken()).run(conn) == "Запасная: 1 позиция"
+    assert SkinsSource(Broken(), Fixed()).run(conn) == "Запасная (запасной путь: нет доступа): 1 позиция"
+    assert holdings(conn, "skins") == [("Case", 2.0, 1.0, "USD", 1000.0, {})]
+    with pytest.raises(RuntimeError, match="Основная не отдал инвентарь \\(нет доступа\\), а нет доступа"):
+        SkinsSource(Broken(), Broken()).run(conn)
