@@ -16,6 +16,7 @@ import argparse
 import random
 import sqlite3
 import sys
+from contextlib import closing
 from dataclasses import dataclass, field
 from datetime import date, timedelta
 from pathlib import Path
@@ -228,7 +229,8 @@ def main(argv: list[str] | None = None) -> int:
 def is_demo(path: Path) -> bool:
     """Пересоздать можно только базу, которую сделал этот скрипт (у неё есть отметка demo_data)."""
     try:
-        with sqlite3.connect(f"file:{path}?mode=ro", uri=True) as conn:
+        # with у sqlite3 не закрывает соединение, а Windows не даёт удалить открытый файл
+        with closing(sqlite3.connect(f"file:{path}?mode=ro", uri=True)) as conn:
             row = conn.execute("SELECT value FROM settings WHERE key = ?", (DEMO_MARK,)).fetchone()
     except sqlite3.Error:
         return False
